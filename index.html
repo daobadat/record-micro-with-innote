@@ -1,0 +1,258 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Meeting Audio Recorder + Innote AI</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div class="app">
+    <header class="header">
+      <div>
+        <h1>Meeting Recorder <span class="tag-ai">Innote AI</span></h1>
+        <p class="subtitle">Ghi âm cuộc họp (Loa + Mic), chép lời thực &amp; tóm tắt AI</p>
+      </div>
+      <div class="header-actions">
+        <button id="btnCaptionWindow" class="btn btn-small">Phụ đề nổi</button>
+        <button id="btnToggleSettings" class="btn btn-small">Cài đặt AI</button>
+        <span id="statusBadge" class="badge badge-idle">Sẵn sàng</span>
+      </div>
+    </header>
+
+    <section id="aiSettingsCard" class="card settings-card hidden">
+      <div class="section-header">
+        <h2>Cấu hình AI (Chép lời &amp; Tóm tắt)</h2>
+        <button id="btnCloseSettings" class="btn-link">Đóng</button>
+      </div>
+
+      <div class="settings-grid">
+        <div class="settings-group">
+          <h3>1. Chép lời thực (Speech-to-Text)</h3>
+          <label class="field-label">Nhà cung cấp STT</label>
+          <select id="sttProvider" class="select-input">
+            <option value="groq">Groq Whisper (Nhanh, miễn phí hạn mức cao)</option>
+            <option value="openai">OpenAI Whisper</option>
+            <option value="custom">OpenAI-compatible STT</option>
+          </select>
+
+          <label class="field-label">API Key STT</label>
+          <input type="password" id="sttApiKey" class="text-input" placeholder="gsk_... hoặc sk-..." />
+
+          <div class="row-2">
+            <div>
+              <label class="field-label">Model STT</label>
+              <input type="text" id="sttModel" class="text-input" placeholder="whisper-large-v3-turbo" />
+            </div>
+            <div>
+              <label class="field-label">Ngôn ngữ</label>
+              <select id="sttLanguage" class="select-input">
+                <option value="vi">Tiếng Việt</option>
+                <option value="en">English</option>
+                <option value="ko">한국어</option>
+                <option value="zh">中文</option>
+                <option value="auto">Tự động / Đa ngôn ngữ</option>
+              </select>
+            </div>
+          </div>
+
+          <label class="field-label">Base URL STT (tùy chọn)</label>
+          <input type="text" id="sttBaseUrl" class="text-input" placeholder="Để trống dùng mặc định" />
+        </div>
+
+        <div class="settings-group">
+          <h3>2. AI Tóm tắt &amp; Làm mịn</h3>
+          <label class="field-label">Nhà cung cấp LLM</label>
+          <select id="llmProvider" class="select-input">
+            <option value="gemini">Google Gemini</option>
+            <option value="groq">Groq</option>
+            <option value="openai">OpenAI</option>
+            <option value="deepseek">DeepSeek</option>
+            <option value="openai-compatible">OpenAI-compatible</option>
+          </select>
+
+          <label class="field-label">API Key LLM</label>
+          <input type="password" id="llmApiKey" class="text-input" placeholder="AIza... hoặc sk-..." />
+
+          <div class="row-2">
+            <div>
+              <label class="field-label">Model LLM</label>
+              <input type="text" id="llmModel" class="text-input" placeholder="gemini-2.5-flash" />
+            </div>
+            <div>
+              <label class="field-label">Tự động tóm tắt</label>
+              <select id="autoSummarizeMinutes" class="select-input">
+                <option value="0">Thủ công (bấm nút)</option>
+                <option value="1">Mỗi 1 phút khi ghi</option>
+                <option value="2">Mỗi 2 phút khi ghi</option>
+                <option value="5">Mỗi 5 phút khi ghi</option>
+              </select>
+            </div>
+          </div>
+
+          <label class="field-label">Base URL LLM (tùy chọn)</label>
+          <input type="text" id="llmBaseUrl" class="text-input" placeholder="Để trống dùng mặc định" />
+        </div>
+      </div>
+    </section>
+
+    <div class="workspace">
+      <div class="col-left">
+        <section class="card timer-card">
+          <div class="timer-display" id="timerDisplay">00:00:00</div>
+          <div class="file-meta" id="liveMeta">Chưa bắt đầu ghi âm</div>
+
+          <div class="title-row">
+            <input
+              type="text"
+              id="meetingTitle"
+              placeholder="Tên cuộc họp (tùy chọn, VD: Daily Standup)..."
+              autocomplete="off"
+            />
+          </div>
+
+          <div class="controls">
+            <button id="btnRecord" class="btn btn-primary">
+              <span class="dot"></span>
+              Bắt đầu ghi âm
+            </button>
+            <button id="btnPause" class="btn btn-secondary" disabled>Tạm dừng</button>
+            <button id="btnStop" class="btn btn-danger" disabled>Dừng &amp; Lưu</button>
+          </div>
+        </section>
+
+        <section class="card">
+          <div class="section-header">
+            <h2>Nguồn âm thanh</h2>
+          </div>
+
+          <div class="source-item">
+            <div class="source-top">
+              <label class="toggle">
+                <input type="checkbox" id="chkSystem" checked />
+                <span>Âm thanh hệ thống (Loa / Meet / Zoom)</span>
+              </label>
+              <span class="gain-val" id="systemGainVal">100%</span>
+            </div>
+            <div class="source-controls">
+              <input type="range" id="systemGain" min="0" max="150" value="100" />
+              <div class="meter"><div class="meter-fill" id="systemMeter"></div></div>
+            </div>
+          </div>
+
+          <div class="source-item">
+            <div class="source-top">
+              <label class="toggle">
+                <input type="checkbox" id="chkMic" checked />
+                <span>Microphone</span>
+              </label>
+              <span class="gain-val" id="micGainVal">100%</span>
+            </div>
+            <select id="micSelect" class="select-input"></select>
+            <div class="source-controls">
+              <input type="range" id="micGain" min="0" max="150" value="100" />
+              <div class="meter"><div class="meter-fill" id="micMeter"></div></div>
+            </div>
+          </div>
+        </section>
+
+        <section class="card">
+          <div class="section-header">
+            <h2>Thư mục lưu tự động</h2>
+            <button id="btnOpenFolder" class="btn-link">Mở thư mục</button>
+          </div>
+          <div class="folder-row">
+            <div id="folderPath" class="folder-path" title="">Đang tải...</div>
+            <button id="btnSelectFolder" class="btn btn-small">Đổi thư mục</button>
+          </div>
+        </section>
+
+        <section class="card recordings-card">
+          <div class="section-header">
+            <h2>File đã lưu gần đây</h2>
+            <button id="btnRefreshList" class="btn-link">Làm mới</button>
+          </div>
+          <div id="recordingsList" class="recordings-list">
+            <div class="empty-state">Chưa có bản ghi nào trong thư mục.</div>
+          </div>
+        </section>
+      </div>
+
+      <div class="col-right">
+        <section class="card ai-panel">
+          <div class="section-header">
+            <div class="panel-title-wrap">
+              <h2>Lời thoại thực (Live Transcript)</h2>
+              <span id="sttStatusPill" class="pill pill-muted">Tắt / Chờ</span>
+            </div>
+            <label class="toggle toggle-compact">
+              <input type="checkbox" id="chkAiEnabled" checked />
+              <span>Ghi lời thực</span>
+            </label>
+          </div>
+
+          <div class="translate-bar">
+            <label class="toggle toggle-compact">
+              <input type="checkbox" id="chkTranslateEnabled" checked />
+              <span>Dịch trực tiếp sang:</span>
+            </label>
+            <select id="translateTargetLang" class="select-compact">
+              <option value="vi">Tiếng Việt</option>
+              <option value="en">English</option>
+              <option value="ko">한국어</option>
+              <option value="zh">中文</option>
+              <option value="ja">日本語</option>
+            </select>
+            <label class="toggle toggle-compact">
+              <input type="checkbox" id="chkCaptionShowOriginal" checked />
+              <span>Kèm lời gốc</span>
+            </label>
+          </div>
+
+          <textarea
+            id="transcriptBox"
+            class="ai-textarea"
+            placeholder="Lời thoại theo thời gian thực sẽ xuất hiện tại đây khi bạn bấm Bắt đầu ghi âm (hoặc bạn có thể dán nội dung cuộc họp vào để tóm tắt)..."
+          ></textarea>
+
+          <div class="ai-toolbar">
+            <button id="btnPolish" class="btn btn-small">Làm mịn chữ</button>
+            <button id="btnCopyTranscript" class="btn btn-small">Sao chép lời</button>
+            <button id="btnClearTranscript" class="btn btn-small">Xóa</button>
+          </div>
+        </section>
+
+        <section class="card ai-panel">
+          <div class="section-header">
+            <h2>Tóm tắt AI (Innote)</h2>
+            <div class="summary-controls">
+              <select id="summaryStyle" class="select-compact">
+                <option value="full">Đầy đủ</option>
+                <option value="decisions">Quyết định &amp; Việc cần làm</option>
+                <option value="short">Ngắn gọn (3-6 ý)</option>
+              </select>
+              <button id="btnSummarize" class="btn btn-accent">Tóm tắt ngay</button>
+            </div>
+          </div>
+
+          <textarea
+            id="summaryBox"
+            class="ai-textarea ai-summary"
+            placeholder="Bấm 'Tóm tắt ngay' bất kỳ lúc nào trong khi đang ghi hoặc sau khi dừng để AI tổng hợp nội dung, quyết định và việc cần làm..."
+          ></textarea>
+
+          <div class="ai-toolbar">
+            <span id="aiStatusText" class="ai-status-text"></span>
+            <div class="ai-toolbar-right">
+              <button id="btnCopySummary" class="btn btn-small">Sao chép tóm tắt</button>
+              <button id="btnSaveMd" class="btn btn-small btn-success">Lưu .md</button>
+            </div>
+          </div>
+        </section>
+      </div>
+    </div>
+  </div>
+
+  <script src="renderer.js"></script>
+</body>
+</html>

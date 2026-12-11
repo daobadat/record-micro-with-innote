@@ -1,0 +1,172 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Phụ đề trực tiếp</title>
+  <style>
+    * {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+    }
+
+    html, body {
+      width: 100%;
+      height: 100%;
+      background: transparent;
+      font-family: 'Segoe UI', system-ui, -apple-system, sans-serif;
+      overflow: hidden;
+      user-select: none;
+    }
+
+    .caption-shell {
+      width: 100%;
+      height: 100%;
+      display: flex;
+      flex-direction: column;
+      background: rgba(15, 23, 42, 0.88);
+      backdrop-filter: blur(12px);
+      border: 1px solid rgba(148, 163, 184, 0.25);
+      border-radius: 12px;
+      color: #f8fafc;
+      overflow: hidden;
+    }
+
+    .caption-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 6px 10px;
+      background: rgba(30, 41, 59, 0.72);
+      border-bottom: 1px solid rgba(148, 163, 184, 0.16);
+      -webkit-app-region: drag;
+      cursor: move;
+    }
+
+    .bar-left {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 11.5px;
+      font-weight: 600;
+      color: #cbd5e1;
+    }
+
+    .lang-pill {
+      padding: 1px 7px;
+      border-radius: 999px;
+      font-size: 10.5px;
+      background: rgba(56, 189, 248, 0.18);
+      color: #38bdf8;
+    }
+
+    .bar-actions {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+      -webkit-app-region: no-drag;
+    }
+
+    .bar-btn {
+      background: rgba(51, 65, 85, 0.7);
+      border: 1px solid rgba(148, 163, 184, 0.2);
+      color: #e2e8f0;
+      border-radius: 6px;
+      padding: 2px 7px;
+      font-size: 11px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+
+    .bar-btn:hover {
+      background: rgba(71, 85, 105, 0.9);
+    }
+
+    .bar-btn.close:hover {
+      background: #ef4444;
+      color: #ffffff;
+    }
+
+    .caption-body {
+      flex: 1;
+      padding: 10px 14px;
+      display: flex;
+      flex-direction: column;
+      justify-content: flex-end;
+      gap: 8px;
+      overflow-y: auto;
+      user-select: text;
+    }
+
+    .caption-empty {
+      margin: auto;
+      color: #94a3b8;
+      font-size: 13px;
+      text-align: center;
+    }
+
+    .caption-item {
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+      animation: fadeIn 0.15s ease-out;
+    }
+
+    @keyframes fadeIn {
+      from { opacity: 0; transform: translateY(3px); }
+      to { opacity: 1; transform: translateY(0); }
+    }
+
+    .line-original {
+      color: #94a3b8;
+      font-size: calc(var(--base-size, 15px) * 0.82);
+      line-height: 1.35;
+    }
+
+    .line-translated {
+      color: #f8fafc;
+      font-size: var(--base-size, 15px);
+      font-weight: 600;
+      line-height: 1.4;
+      text-shadow: 0 1px 2px rgba(0, 0, 0, 0.5);
+    }
+
+    .line-translating {
+      color: #38bdf8;
+      font-size: calc(var(--base-size, 15px) * 0.88);
+      font-style: italic;
+    }
+
+    ::-webkit-scrollbar {
+      width: 5px;
+    }
+    ::-webkit-scrollbar-thumb {
+      background: rgba(148, 163, 184, 0.35);
+      border-radius: 999px;
+    }
+  </style>
+</head>
+<body>
+  <div class="caption-shell">
+    <div class="caption-bar">
+      <div class="bar-left">
+        <span>Phụ đề trực tiếp</span>
+        <span id="langPill" class="lang-pill">Dịch → VI</span>
+      </div>
+      <div class="bar-actions">
+        <button id="btnFontDown" class="bar-btn" title="Giảm cỡ chữ">A-</button>
+        <button id="btnFontUp" class="bar-btn" title="Tăng cỡ chữ">A+</button>
+        <button id="btnClear" class="bar-btn" title="Xóa phụ đề">Xóa</button>
+        <button id="btnClose" class="bar-btn close" title="Đóng cửa sổ phụ đề">×</button>
+      </div>
+    </div>
+
+    <div id="captionBody" class="caption-body">
+      <div class="caption-empty">Đang chờ lời thoại từ cuộc họp...</div>
+    </div>
+  </div>
+
+  <script src="caption.js"></script>
+</body>
+</html>
