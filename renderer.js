@@ -1,6 +1,7 @@
 const btnRecord = document.getElementById('btnRecord');
 const btnPause = document.getElementById('btnPause');
 const btnStop = document.getElementById('btnStop');
+const btnLiveCaptionOnly = document.getElementById('btnLiveCaptionOnly');
 const statusBadge = document.getElementById('statusBadge');
 const timerDisplay = document.getElementById('timerDisplay');
 const liveMeta = document.getElementById('liveMeta');
@@ -15,6 +16,22 @@ const micGainVal = document.getElementById('micGainVal');
 const systemMeter = document.getElementById('systemMeter');
 const micMeter = document.getElementById('micMeter');
 const micSelect = document.getElementById('micSelect');
+
+const notebookUrlInput = document.getElementById('notebookUrl');
+const chkAutoOpenNotebook = document.getElementById('chkAutoOpenNotebook');
+const btnOpenNotebook = document.getElementById('btnOpenNotebook');
+const notebookQueueBox = document.getElementById('notebookQueueBox');
+const notebookQueueText = document.getElementById('notebookQueueText');
+const btnSyncNotebookQueue = document.getElementById('btnSyncNotebookQueue');
+
+const localAiBanner = document.getElementById('localAiBanner');
+const localAiBannerText = document.getElementById('localAiBannerText');
+const btnSelectLocalDirBanner = document.getElementById('btnSelectLocalDirBanner');
+const btnOpenSettingsBanner = document.getElementById('btnOpenSettingsBanner');
+const aiModeSelect = document.getElementById('aiModeSelect');
+const localAiDirPath = document.getElementById('localAiDirPath');
+const btnSelectLocalAiDir = document.getElementById('btnSelectLocalAiDir');
+const localAiChecklist = document.getElementById('localAiChecklist');
 
 const folderPathEl = document.getElementById('folderPath');
 const btnSelectFolder = document.getElementById('btnSelectFolder');
@@ -35,7 +52,6 @@ const llmProvider = document.getElementById('llmProvider');
 const llmApiKey = document.getElementById('llmApiKey');
 const llmModel = document.getElementById('llmModel');
 const llmBaseUrl = document.getElementById('llmBaseUrl');
-const autoSummarizeMinutes = document.getElementById('autoSummarizeMinutes');
 
 const chkAiEnabled = document.getElementById('chkAiEnabled');
 const chkTranslateEnabled = document.getElementById('chkTranslateEnabled');
@@ -43,28 +59,18 @@ const translateTargetLang = document.getElementById('translateTargetLang');
 const chkCaptionShowOriginal = document.getElementById('chkCaptionShowOriginal');
 const sttStatusPill = document.getElementById('sttStatusPill');
 const transcriptBox = document.getElementById('transcriptBox');
-const btnPolish = document.getElementById('btnPolish');
+const aiStatusText = document.getElementById('aiStatusText');
 const btnCopyTranscript = document.getElementById('btnCopyTranscript');
 const btnClearTranscript = document.getElementById('btnClearTranscript');
 
-const summaryStyle = document.getElementById('summaryStyle');
-const btnSummarize = document.getElementById('btnSummarize');
-const summaryBox = document.getElementById('summaryBox');
-const aiStatusText = document.getElementById('aiStatusText');
-const btnCopySummary = document.getElementById('btnCopySummary');
-const btnSaveMd = document.getElementById('btnSaveMd');
-
 let config = {};
 let isRecording = false;
+let isCaptionOnlySession = false;
 let isPaused = false;
 let elapsedMs = 0;
 let lastTickAt = 0;
 let timerInterval = null;
 let meterAnimId = null;
-let autoSummarizeTimer = null;
-let lastSummarizedLength = 0;
-let lastSavedWavPath = '';
-let lastMeetingTitle = '';
 
 let audioCtx = null;
 let workletNode = null;
@@ -76,6 +82,7 @@ let systemAnalyser = null;
 let micAnalyser = null;
 let currentFileName = '';
 let recordedBytes = 0;
+let latestFilePath = '';
 
 function formatDuration(ms) {
   const totalSec = Math.floor(ms / 1000);
@@ -97,9 +104,13 @@ function setBadge(state, text) {
   statusBadge.textContent = text;
 }
 
+function setSttPill(state, text) {
+  sttStatusPill.className = `pill pill-${state}`;
+  sttStatusPill.textContent = text;
+}
+
 async function loadMicrophones() {
   try {
-    // Request brief permission if labels are empty
     const devices = await navigator.mediaDevices.enumerateDevices();
     let audioInputs = devices.filter((d) => d.kind === 'audioinput');
 
@@ -138,14 +149,70 @@ async function loadMicrophones() {
   }
 }
 
+async function refreshLocalAiStatus() {
+  const status = await window.recorderAPI.getLocalAiStatus();
+  localAiDirPath.textContent = status.dir;
+  localAiDirPath.title = status.dir;
+
+  const mode = config.aiMode || 'auto';
+  if (status.ready) {
+    localAiBanner.classList.add('hidden');
+    localAiChecklist.className = 'local-checklist ok';
+    localAiChecklist.textContent =
+      'AI Offline đã sẵn sàng: whisper-server + llama-server + Whisper + Model dịch + Silero VAD.';
+  } else {
+    localAiChecklist.className = 'local-checklist warn';
+    localAiChecklist.textContent = `Thiếu thành phần Offline: ${status.missing.join(', ')}. Chạy scripts\\download-local-ai.ps1 hoặc chọn thư mục từ USB.`;
+
+    const shouldWarnOnStartup = mode === 'offline' || !status.online;
+    if (shouldWarnOnStartup || mode === 'auto') {
+      localAiBanner.classList.remove('hidden');
+      localAiBannerText.textContent = `Chưa đủ file AI Offline (thiếu: ${status.missing.join(', ')}).`;
+    } else {
+      localAiBanner.classList.add('hidden');
+    }
+  }
+}
+
+async function refreshNotebookQueue() {
+  const { queue, online } = await window.recorderAPI.getNotebookQueue();
+  if (!queue || queue.length === 0) {
+    notebookQueueBox.classList.add('hidden');
+    return;
+  }
+  notebookQueueBox.classList.remove('hidden');
+  notebookQueueText.textContent = online
+    ? `Đã có mạng! ${queue.length} file đang chờ đưa lên NotebookLM.`
+    : `Đang ngoại tuyến: ${queue.length} file đã lưu chờ đồng bộ NotebookLM khi có mạng.`;
+  btnSyncNotebookQueue.disabled = !online;
+}
+
+async function openNotebookWithFile(filePath = '') {
+  try {
+    const res = await window.recorderAPI.openNotebook({
+      url: notebookUrlInput.value.trim(),
+      filePath: filePath || latestFilePath,
+    });
+    if (res?.queuedOffline) {
+      liveMeta.textContent = `Đang ngoại tuyến — đã lưu vào hàng chờ đồng bộ NotebookLM (${res.queueLength} file).`;
+      await refreshNotebookQueue();
+    }
+  } catch (err) {
+    alert(`Không mở được NotebookLM: ${err.message}`);
+  }
+}
+
 async function refreshRecordings() {
   const files = await window.recorderAPI.listRecordings();
   recordingsList.innerHTML = '';
 
   if (!files || files.length === 0) {
+    latestFilePath = '';
     recordingsList.innerHTML = '<div class="empty-state">Chưa có bản ghi nào trong thư mục.</div>';
     return;
   }
+
+  latestFilePath = files[0].path;
 
   files.forEach((file) => {
     const item = document.createElement('div');
@@ -157,11 +224,15 @@ async function refreshRecordings() {
         <div class="recording-name" title="${file.name}">${file.name}</div>
         <div class="recording-sub">${formatBytes(file.size)} • ${dateStr}</div>
       </div>
-      <button class="btn btn-small">Mở vị trí</button>
+      <button class="btn btn-small btn-reveal">Mở vị trí</button>
+      <button class="btn btn-notebook btn-nb">NotebookLM</button>
     `;
 
-    item.querySelector('button').addEventListener('click', () => {
+    item.querySelector('.btn-reveal').addEventListener('click', () => {
       window.recorderAPI.revealFile(file.path);
+    });
+    item.querySelector('.btn-nb').addEventListener('click', () => {
+      openNotebookWithFile(file.path);
     });
 
     recordingsList.appendChild(item);
@@ -194,96 +265,17 @@ function updateMeters() {
 
 function updateLiveMeta() {
   if (!isRecording) return;
+  if (isCaptionOnlySession) {
+    liveMeta.textContent = isPaused
+      ? 'Phụ đề Live đang tạm dừng'
+      : 'Đang chạy Chỉ phụ đề Live (không lưu file .wav)';
+    return;
+  }
   const stateLabel = isPaused ? 'Đang tạm dừng' : 'Đang ghi';
   liveMeta.textContent = `${stateLabel}: ${currentFileName} (${formatBytes(recordedBytes)})`;
 }
 
-function setSttPill(state, text) {
-  sttStatusPill.className = `pill pill-${state}`;
-  sttStatusPill.textContent = text;
-}
-
-function stopAutoSummarizeTimer() {
-  if (autoSummarizeTimer) {
-    clearInterval(autoSummarizeTimer);
-    autoSummarizeTimer = null;
-  }
-}
-
-function startAutoSummarizeTimer() {
-  stopAutoSummarizeTimer();
-  const mins = Number(config.autoSummarizeMinutes) || 0;
-  if (mins <= 0) return;
-
-  autoSummarizeTimer = setInterval(() => {
-    if (!isRecording || isPaused) return;
-    const text = transcriptBox.value.trim();
-    if (text && text.length > lastSummarizedLength + 20) {
-      runSummarize(true);
-    }
-  }, mins * 60 * 1000);
-}
-
-async function runSummarize(isAuto = false) {
-  const transcript = transcriptBox.value.trim();
-  if (!transcript) {
-    if (!isAuto) aiStatusText.textContent = 'Chưa có lời thoại để tóm tắt.';
-    return;
-  }
-
-  btnSummarize.disabled = true;
-  aiStatusText.textContent = isAuto ? 'Đang tự động tóm tắt...' : 'Đang tóm tắt AI...';
-  try {
-    const summary = await window.recorderAPI.summarizeTranscript({ transcript, additional: '' });
-    summaryBox.value = summary;
-    lastSummarizedLength = transcript.length;
-    aiStatusText.textContent = `Đã cập nhật tóm tắt lúc ${new Date().toLocaleTimeString('vi-VN')}`;
-  } catch (err) {
-    aiStatusText.textContent = `Lỗi tóm tắt: ${err.message}`;
-  } finally {
-    btnSummarize.disabled = false;
-  }
-}
-
-async function runPolish() {
-  const transcript = transcriptBox.value.trim();
-  if (!transcript) {
-    aiStatusText.textContent = 'Chưa có lời thoại để làm mịn.';
-    return;
-  }
-
-  btnPolish.disabled = true;
-  aiStatusText.textContent = 'Đang làm mịn câu chữ...';
-  try {
-    const polished = await window.recorderAPI.polishTranscript({ transcript });
-    transcriptBox.value = polished;
-    aiStatusText.textContent = 'Đã làm mịn lời thoại.';
-  } catch (err) {
-    aiStatusText.textContent = `Lỗi làm mịn: ${err.message}`;
-  } finally {
-    btnPolish.disabled = false;
-  }
-}
-
-async function saveMarkdownFile(wavPathOverride = '') {
-  const transcript = transcriptBox.value.trim();
-  const summary = summaryBox.value.trim();
-  if (!transcript && !summary) {
-    aiStatusText.textContent = 'Chưa có lời thoại hoặc tóm tắt để lưu.';
-    return null;
-  }
-  const res = await window.recorderAPI.saveMarkdown({
-    wavPath: wavPathOverride || lastSavedWavPath,
-    title: meetingTitleInput.value.trim() || lastMeetingTitle,
-    transcript,
-    summary,
-  });
-  aiStatusText.textContent = `Đã lưu file: ${res.fileName}`;
-  return res;
-}
-
 function cleanupStreams() {
-  stopAutoSummarizeTimer();
   if (meterAnimId) {
     cancelAnimationFrame(meterAnimId);
     meterAnimId = null;
@@ -316,13 +308,22 @@ function cleanupStreams() {
   micMeter.style.width = '0%';
 }
 
-async function startRecording() {
+async function startSession({ captionOnly = false } = {}) {
   if (!chkSystem.checked && !chkMic.checked) {
     alert('Vui lòng bật ít nhất một nguồn âm thanh (Âm thanh hệ thống hoặc Microphone).');
     return;
   }
 
+  if (captionOnly && config.aiMode === 'cloud' && (!config.sttApiKey || !config.sttApiKey.trim())) {
+    aiSettingsCard.classList.remove('hidden');
+    aiStatusText.textContent = 'Chế độ Chỉ Cloud cần API Key STT.';
+    sttApiKey.focus();
+    return;
+  }
+
+  isCaptionOnlySession = captionOnly;
   btnRecord.disabled = true;
+  btnLiveCaptionOnly.disabled = true;
   liveMeta.textContent = 'Đang khởi tạo luồng âm thanh...';
 
   try {
@@ -340,7 +341,6 @@ async function startRecording() {
         video: true,
       });
 
-      // Stop video track immediately since we only need system audio
       systemStream.getVideoTracks().forEach((t) => t.stop());
 
       if (systemStream.getAudioTracks().length > 0) {
@@ -384,16 +384,18 @@ async function startRecording() {
     const started = await window.recorderAPI.startRecording({
       title: meetingTitleInput.value,
       sampleRate: audioCtx.sampleRate,
+      captionOnly,
     });
-    currentFileName = started.fileName;
-    lastSavedWavPath = started.filePath;
-    lastMeetingTitle = meetingTitleInput.value.trim();
+    currentFileName = started.fileName || '';
     recordedBytes = 44;
-    lastSummarizedLength = 0;
 
-    if (chkAiEnabled.checked) {
-      if (config.sttApiKey && config.sttApiKey.trim()) {
-        setSttPill('active', 'Đang nghe...');
+    const canRunStt =
+      config.aiMode === 'offline' ||
+      config.aiMode === 'auto' ||
+      (config.sttApiKey && config.sttApiKey.trim());
+    if (captionOnly || chkAiEnabled.checked) {
+      if (canRunStt) {
+        setSttPill('active', config.aiMode === 'offline' ? 'Đang nghe (Offline)...' : 'Đang nghe...');
       } else {
         setSttPill('error', 'Thiếu API Key STT');
       }
@@ -410,7 +412,6 @@ async function startRecording() {
       }
     };
 
-    // Connect mix -> worklet (do not connect to destination to avoid echo)
     const silentDest = audioCtx.createGain();
     silentDest.gain.value = 0;
     mixBus.connect(workletNode);
@@ -423,12 +424,13 @@ async function startRecording() {
     lastTickAt = Date.now();
 
     timerDisplay.textContent = '00:00:00';
-    setBadge('recording', 'Đang ghi âm');
+    setBadge('recording', captionOnly ? 'Phụ đề Live' : 'Đang ghi âm');
     updateLiveMeta();
 
     btnPause.disabled = false;
     btnPause.textContent = 'Tạm dừng';
     btnStop.disabled = false;
+    btnStop.textContent = captionOnly ? 'Dừng phụ đề' : 'Dừng & Lưu';
     chkSystem.disabled = true;
     chkMic.disabled = true;
     micSelect.disabled = true;
@@ -443,12 +445,14 @@ async function startRecording() {
     }, 250);
 
     updateMeters();
-    startAutoSummarizeTimer();
   } catch (err) {
-    console.error('Failed to start recording:', err);
+    console.error('Failed to start session:', err);
     cleanupStreams();
     isRecording = false;
+    isCaptionOnlySession = false;
     btnRecord.disabled = false;
+    btnLiveCaptionOnly.disabled = false;
+    btnStop.textContent = 'Dừng & Lưu';
     setBadge('idle', 'Sẵn sàng');
     liveMeta.textContent = `Lỗi: ${err.message}`;
   }
@@ -464,7 +468,7 @@ function togglePause() {
     btnPause.textContent = 'Tiếp tục';
   } else {
     lastTickAt = Date.now();
-    setBadge('recording', 'Đang ghi âm');
+    setBadge('recording', isCaptionOnlySession ? 'Phụ đề Live' : 'Đang ghi âm');
     btnPause.textContent = 'Tạm dừng';
   }
   updateLiveMeta();
@@ -473,9 +477,11 @@ function togglePause() {
 async function stopRecording() {
   if (!isRecording) return;
 
+  const wasCaptionOnly = isCaptionOnlySession;
   btnPause.disabled = true;
   btnStop.disabled = true;
   isRecording = false;
+  isCaptionOnlySession = false;
   isPaused = false;
 
   if (workletNode) {
@@ -489,22 +495,31 @@ async function stopRecording() {
   setBadge('idle', 'Sẵn sàng');
   setSttPill('muted', 'Tắt / Chờ');
   btnRecord.disabled = false;
+  btnLiveCaptionOnly.disabled = false;
+  btnStop.textContent = 'Dừng & Lưu';
   chkSystem.disabled = false;
   chkMic.disabled = false;
   micSelect.disabled = false;
+
+  if (wasCaptionOnly) {
+    liveMeta.textContent = 'Đã dừng phụ đề Live (không lưu file .wav)';
+    return;
+  }
+
   meetingTitleInput.value = '';
 
   if (saved) {
-    lastSavedWavPath = saved.filePath;
+    latestFilePath = saved.filePath;
     liveMeta.textContent = `Đã lưu: ${saved.fileName} (${formatBytes(saved.totalBytes)})`;
-    if (transcriptBox.value.trim() || summaryBox.value.trim()) {
-      await saveMarkdownFile(saved.filePath);
+    await refreshRecordings();
+
+    if (chkAutoOpenNotebook.checked) {
+      await openNotebookWithFile(saved.filePath);
     }
   } else {
     liveMeta.textContent = 'Đã dừng ghi âm';
+    await refreshRecordings();
   }
-
-  await refreshRecordings();
 }
 
 async function init() {
@@ -523,6 +538,7 @@ async function init() {
   micGainVal.textContent = `${micPercent}%`;
 
   chkAiEnabled.checked = config.aiEnabled !== false;
+  aiModeSelect.value = config.aiMode || 'auto';
   sttProvider.value = config.sttProvider || 'groq';
   sttApiKey.value = config.sttApiKey || '';
   sttModel.value = config.sttModel || 'whisper-large-v3-turbo';
@@ -532,18 +548,62 @@ async function init() {
   llmApiKey.value = config.llmApiKey || '';
   llmModel.value = config.llmModel || 'gemini-2.5-flash';
   llmBaseUrl.value = config.llmBaseUrl || '';
-  summaryStyle.value = config.summaryStyle || 'full';
-  autoSummarizeMinutes.value = String(config.autoSummarizeMinutes || 0);
   chkTranslateEnabled.checked = config.translateEnabled !== false;
-  translateTargetLang.value = config.translateTargetLang || 'vi';
+  translateTargetLang.value = config.translateTargetLang || 'en';
   chkCaptionShowOriginal.checked = config.captionShowOriginal !== false;
+
+  notebookUrlInput.value = config.notebookUrl || 'https://notebooklm.google.com/';
+  chkAutoOpenNotebook.checked = config.autoOpenNotebookOnStop !== false;
 
   await loadMicrophones();
   await refreshRecordings();
+  await refreshLocalAiStatus();
+  await refreshNotebookQueue();
 
-  btnRecord.addEventListener('click', startRecording);
+  btnRecord.addEventListener('click', () => startSession({ captionOnly: false }));
+  btnLiveCaptionOnly.addEventListener('click', () => startSession({ captionOnly: true }));
   btnPause.addEventListener('click', togglePause);
   btnStop.addEventListener('click', stopRecording);
+
+  btnOpenNotebook.addEventListener('click', () => openNotebookWithFile());
+  btnSyncNotebookQueue.addEventListener('click', async () => {
+    const res = await window.recorderAPI.syncNotebookQueue();
+    if (!res.online) {
+      alert('Máy vẫn chưa có kết nối mạng để mở NotebookLM.');
+    }
+    await refreshNotebookQueue();
+  });
+  window.addEventListener('online', () => {
+    refreshNotebookQueue();
+    refreshLocalAiStatus();
+  });
+  window.addEventListener('offline', () => {
+    refreshNotebookQueue();
+    refreshLocalAiStatus();
+  });
+
+  btnOpenSettingsBanner.addEventListener('click', () => {
+    aiSettingsCard.classList.remove('hidden');
+  });
+  const handleSelectLocalAiDir = async () => {
+    const res = await window.recorderAPI.selectLocalAiDir();
+    if (res) {
+      config = await window.recorderAPI.getConfig();
+      await refreshLocalAiStatus();
+    }
+  };
+  btnSelectLocalAiDir.addEventListener('click', handleSelectLocalAiDir);
+  btnSelectLocalDirBanner.addEventListener('click', handleSelectLocalAiDir);
+  aiModeSelect.addEventListener('change', async () => {
+    config = await window.recorderAPI.setConfig({ aiMode: aiModeSelect.value });
+    await refreshLocalAiStatus();
+  });
+  notebookUrlInput.addEventListener('input', () => {
+    window.recorderAPI.setConfig({ notebookUrl: notebookUrlInput.value.trim() });
+  });
+  chkAutoOpenNotebook.addEventListener('change', () => {
+    window.recorderAPI.setConfig({ autoOpenNotebookOnStop: chkAutoOpenNotebook.checked });
+  });
 
   btnSelectFolder.addEventListener('click', async () => {
     const selected = await window.recorderAPI.selectFolder();
@@ -586,7 +646,6 @@ async function init() {
     window.recorderAPI.setConfig({ micGain: pct / 100 });
   });
 
-  // AI & Settings handlers
   btnToggleSettings.addEventListener('click', () => {
     aiSettingsCard.classList.toggle('hidden');
   });
@@ -615,6 +674,7 @@ async function init() {
   chkCaptionShowOriginal.addEventListener('change', () =>
     updateAiConfig({ captionShowOriginal: chkCaptionShowOriginal.checked })
   );
+
   sttProvider.addEventListener('change', () => {
     const defaultStt = sttProvider.value === 'openai' ? 'whisper-1' : 'whisper-large-v3-turbo';
     sttModel.value = defaultStt;
@@ -640,15 +700,6 @@ async function init() {
   llmApiKey.addEventListener('input', () => updateAiConfig({ llmApiKey: llmApiKey.value }));
   llmModel.addEventListener('input', () => updateAiConfig({ llmModel: llmModel.value }));
   llmBaseUrl.addEventListener('input', () => updateAiConfig({ llmBaseUrl: llmBaseUrl.value }));
-  summaryStyle.addEventListener('change', () => updateAiConfig({ summaryStyle: summaryStyle.value }));
-  autoSummarizeMinutes.addEventListener('change', async () => {
-    await updateAiConfig({ autoSummarizeMinutes: Number(autoSummarizeMinutes.value) || 0 });
-    if (isRecording) startAutoSummarizeTimer();
-  });
-
-  btnSummarize.addEventListener('click', () => runSummarize(false));
-  btnPolish.addEventListener('click', runPolish);
-  btnSaveMd.addEventListener('click', () => saveMarkdownFile());
 
   btnCopyTranscript.addEventListener('click', async () => {
     if (!transcriptBox.value) return;
@@ -656,15 +707,8 @@ async function init() {
     aiStatusText.textContent = 'Đã sao chép lời thoại.';
   });
 
-  btnCopySummary.addEventListener('click', async () => {
-    if (!summaryBox.value) return;
-    await navigator.clipboard.writeText(summaryBox.value);
-    aiStatusText.textContent = 'Đã sao chép bản tóm tắt.';
-  });
-
   btnClearTranscript.addEventListener('click', () => {
     transcriptBox.value = '';
-    lastSummarizedLength = 0;
   });
 
   window.recorderAPI.onTranscriptSegment(({ timestamp, text, translated }) => {

@@ -1,28 +1,28 @@
-const { app, BrowserWindow, ipcMain, dialog, shell, session, desktopCapturer } = require('electron');
+const { app, BrowserWindow, ipcMain, dialog, shell, session, desktopCapturer, net } = require('electron');
 const path = require('path');
 const fs = require('fs');
 const {
   TARGET_SAMPLE_RATE,
   downsampleStereoTo16kMono,
   transcribeChunk,
-  summarizeTranscript,
-  polishTranscript,
   translateText,
 } = require('./ai-service');
+const { AudioSegmenter } = require('./audio-segmenter');
+const {
+  checkLocalAssets,
+  stopLocalServers,
+} = require('./local-ai-manager');
 
 const DEFAULT_SAMPLE_RATE = 48000;
 const NUM_CHANNELS = 2;
 const BITS_PER_SAMPLE = 16;
-const STT_CHUNK_SECONDS = 5;
-const STT_CHUNK_SAMPLES = TARGET_SAMPLE_RATE * STT_CHUNK_SECONDS;
 
 let mainWindow = null;
 let captionWindow = null;
 let activeRecording = null;
-let sttSampleQueue = [];
-let sttSampleCount = 0;
+const sttSegmenter = new AudioSegmenter();
 let sttWorkerPromise = Promise.resolve();
-let sttElapsedOffsetSec = 0;
+let sttPreviousText = '';
 
 function getConfigPath() {
   return path.join(app.getPath('userData'), 'config.json');
@@ -41,6 +41,8 @@ function loadConfig() {
     systemGain: 1.0,
     micGain: 1.0,
     aiEnabled: true,
+    aiMode: 'auto',
+    localAiDir: '',
     sttProvider: 'groq',
     sttApiKey: '',
     sttModel: 'whisper-large-v3-turbo',
@@ -50,11 +52,15 @@ function loadConfig() {
     llmApiKey: '',
     llmModel: 'gemini-2.5-flash',
     llmBaseUrl: '',
-    summaryStyle: 'full',
-    autoSummarizeMinutes: 0,
     translateEnabled: true,
-    translateTargetLang: 'vi',
+    translateTargetLang: 'en',
     captionShowOriginal: true,
+    captionBgOpacity: 0.88,
+    captionTextColor: '#f8fafc',
+    captionFontSize: 16,
+    notebookUrl: 'https://notebooklm.google.com/',
+    autoOpenNotebookOnStop: true,
+    pendingNotebookQueue: [],
   };
 
   try {
@@ -113,8 +119,8 @@ function buildWavHeader(dataBytes, sampleRate = DEFAULT_SAMPLE_RATE, channels = 
   buffer.writeUInt32LE(36 + dataBytes, 4);
   buffer.write('WAVE', 8);
   buffer.write('fmt ', 12);
-  buffer.writeUInt32LE(16, 16); // PCM chunk size
-  buffer.writeUInt16LE(1, 20); // AudioFormat = 1 (PCM)
+  buffer.writeUInt32LE(16, 16);
+  buffer.writeUInt16LE(1, 20);
   buffer.writeUInt16LE(channels, 22);
   buffer.writeUInt32LE(sampleRate, 24);
   buffer.writeUInt32LE(byteRate, 28);
@@ -128,8 +134,12 @@ function buildWavHeader(dataBytes, sampleRate = DEFAULT_SAMPLE_RATE, channels = 
 function finalizeActiveRecording() {
   if (!activeRecording) return null;
 
-  const { fd, filePath, dataBytes, sampleRate, startedAt } = activeRecording;
+  const { fd, filePath, dataBytes, sampleRate, startedAt, captionOnly } = activeRecording;
   activeRecording = null;
+
+  if (captionOnly || fd === null) {
+    return null;
+  }
 
   try {
     const header = buildWavHeader(dataBytes, sampleRate, NUM_CHANNELS, BITS_PER_SAMPLE);
@@ -155,7 +165,7 @@ function createWindow() {
     minWidth: 740,
     minHeight: 620,
     backgroundColor: '#0f172a',
-    title: 'Meeting Audio Recorder + Innote AI',
+    title: 'Meeting Audio Recorder',
     autoHideMenuBar: true,
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
@@ -183,22 +193,37 @@ function createWindow() {
 
 function showCaptionWindow() {
   if (captionWindow && !captionWindow.isDestroyed()) {
+    captionWindow.setAlwaysOnTop(true, 'screen-saver');
     captionWindow.show();
+    captionWindow.moveTop();
     sendToRenderer('caption:visibility', true);
     return true;
   }
 
+  const winWidth = 700;
+  const winHeight = 175;
+  let x;
+  let y;
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    const bounds = mainWindow.getBounds();
+    x = Math.round(bounds.x + (bounds.width - winWidth) / 2);
+    y = Math.round(bounds.y + bounds.height - winHeight - 24);
+  }
+
   captionWindow = new BrowserWindow({
-    width: 680,
-    height: 170,
-    minWidth: 340,
+    width: winWidth,
+    height: winHeight,
+    x,
+    y,
+    minWidth: 360,
     minHeight: 110,
+    show: false,
     alwaysOnTop: true,
     frame: false,
     transparent: true,
     resizable: true,
     hasShadow: false,
-    skipTaskbar: true,
+    skipTaskbar: false,
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
       contextIsolation: true,
@@ -206,7 +231,14 @@ function showCaptionWindow() {
     },
   });
 
-  captionWindow.setAlwaysOnTop(true, 'floating');
+  captionWindow.once('ready-to-show', () => {
+    if (captionWindow && !captionWindow.isDestroyed()) {
+      captionWindow.setAlwaysOnTop(true, 'screen-saver');
+      captionWindow.show();
+      captionWindow.moveTop();
+    }
+  });
+
   captionWindow.loadFile('caption.html');
   captionWindow.on('closed', () => {
     captionWindow = null;
@@ -226,8 +258,7 @@ function hideCaptionWindow() {
 }
 
 app.whenReady().then(() => {
-  // Enable system audio loopback capture via getDisplayMedia without picker UI
-  session.defaultSession.setDisplayMediaRequestHandler(async (request, callback) => {
+  session.defaultSession.setDisplayMediaRequestHandler(async (_request, callback) => {
     try {
       const sources = await desktopCapturer.getSources({ types: ['screen'] });
       if (sources.length > 0) {
@@ -251,9 +282,14 @@ app.whenReady().then(() => {
 });
 
 app.on('window-all-closed', () => {
+  stopLocalServers();
   if (process.platform !== 'darwin') {
     app.quit();
   }
+});
+
+app.on('will-quit', () => {
+  stopLocalServers();
 });
 
 // IPC Handlers
@@ -303,12 +339,88 @@ ipcMain.handle('file:reveal', (_event, filePath) => {
   return false;
 });
 
+ipcMain.handle('local-ai:status', () => {
+  const cfg = loadConfig();
+  return {
+    ...checkLocalAssets(cfg.localAiDir),
+    online: net.isOnline(),
+  };
+});
+
+ipcMain.handle('local-ai:select-dir', async () => {
+  const cfg = loadConfig();
+  const result = await dialog.showOpenDialog(mainWindow, {
+    title: 'Chọn thư mục chứa bộ AI Offline (bin + models, có thể từ USB)',
+    defaultPath: cfg.localAiDir || path.join(__dirname, 'local-ai'),
+    properties: ['openDirectory'],
+  });
+  if (result.canceled || result.filePaths.length === 0) return null;
+  const selected = result.filePaths[0];
+  saveConfig({ localAiDir: selected });
+  return {
+    ...checkLocalAssets(selected),
+    online: net.isOnline(),
+  };
+});
+
+ipcMain.handle('notebook:open', async (_event, { url, filePath } = {}) => {
+  const cfg = loadConfig();
+  const targetUrl = (url || cfg.notebookUrl || 'https://notebooklm.google.com/').trim();
+  if (!/^https?:\/\//i.test(targetUrl)) {
+    throw new Error('Link NotebookLM phải bắt đầu bằng http:// hoặc https://');
+  }
+
+  if (!net.isOnline()) {
+    const queue = Array.isArray(cfg.pendingNotebookQueue) ? [...cfg.pendingNotebookQueue] : [];
+    if (filePath && fs.existsSync(filePath) && !queue.some((q) => q.filePath === filePath)) {
+      queue.push({
+        filePath,
+        fileName: path.basename(filePath),
+        savedAt: Date.now(),
+      });
+      saveConfig({ pendingNotebookQueue: queue });
+    }
+    return { queuedOffline: true, queueLength: queue.length };
+  }
+
+  await shell.openExternal(targetUrl);
+  if (filePath && fs.existsSync(filePath)) {
+    shell.showItemInFolder(filePath);
+  }
+  return { queuedOffline: false, queueLength: (cfg.pendingNotebookQueue || []).length };
+});
+
+ipcMain.handle('notebook:queue-get', () => {
+  const cfg = loadConfig();
+  const queue = (cfg.pendingNotebookQueue || []).filter((q) => q.filePath && fs.existsSync(q.filePath));
+  if (queue.length !== (cfg.pendingNotebookQueue || []).length) {
+    saveConfig({ pendingNotebookQueue: queue });
+  }
+  return { queue, online: net.isOnline() };
+});
+
+ipcMain.handle('notebook:queue-sync', async () => {
+  const cfg = loadConfig();
+  if (!net.isOnline()) {
+    return { online: false, synced: 0, queue: cfg.pendingNotebookQueue || [] };
+  }
+  const queue = (cfg.pendingNotebookQueue || []).filter((q) => q.filePath && fs.existsSync(q.filePath));
+  if (queue.length === 0) {
+    return { online: true, synced: 0, queue: [] };
+  }
+  const targetUrl = (cfg.notebookUrl || 'https://notebooklm.google.com/').trim();
+  await shell.openExternal(targetUrl);
+  shell.showItemInFolder(queue[queue.length - 1].filePath);
+  saveConfig({ pendingNotebookQueue: [] });
+  return { online: true, synced: queue.length, queue: [] };
+});
+
 ipcMain.handle('recordings:list', () => {
   const { saveFolder } = loadConfig();
   try {
     ensureFolderExists(saveFolder);
     const entries = fs.readdirSync(saveFolder, { withFileTypes: true });
-    const files = entries
+    return entries
       .filter((e) => e.isFile() && /\.(wav|mp3|m4a|webm)$/i.test(e.name))
       .map((e) => {
         const fullPath = path.join(saveFolder, e.name);
@@ -322,8 +434,6 @@ ipcMain.handle('recordings:list', () => {
       })
       .sort((a, b) => b.mtimeMs - a.mtimeMs)
       .slice(0, 20);
-
-    return files;
   } catch (err) {
     console.error('Failed to list recordings:', err);
     return [];
@@ -349,54 +459,51 @@ function sendToCaption(channel, payload) {
   }
 }
 
-function drainSttSamples(maxSamples) {
-  const take = maxSamples ? Math.min(maxSamples, sttSampleCount) : sttSampleCount;
-  if (take <= 0) return new Int16Array(0);
-
-  const out = new Int16Array(take);
-  let offset = 0;
-  while (offset < take && sttSampleQueue.length > 0) {
-    const head = sttSampleQueue[0];
-    const needed = take - offset;
-    if (head.length <= needed) {
-      out.set(head, offset);
-      offset += head.length;
-      sttSampleQueue.shift();
-    } else {
-      out.set(head.subarray(0, needed), offset);
-      sttSampleQueue[0] = head.subarray(needed);
-      offset += needed;
-    }
-  }
-  sttSampleCount -= take;
-  return out;
-}
-
 function enqueueSttTranscription(samples, startSec, cfg) {
   sttWorkerPromise = sttWorkerPromise
     .then(async () => {
-      sendToRenderer('ai:stt-status', { state: 'transcribing' });
-      const text = await transcribeChunk(samples, cfg);
+      const online = net.isOnline();
+      sendToRenderer('ai:stt-status', { state: 'transcribing', online });
+      const prevContext = sttPreviousText;
+      const { text, detectedLang, engine: sttEngine } = await transcribeChunk(
+        samples,
+        cfg,
+        prevContext,
+        online
+      );
       if (text) {
+        sttPreviousText = text;
         const timestamp = formatMmSs(startSec);
+        const sourceLang = (detectedLang || cfg.sttLanguage || 'vi').trim().toLowerCase();
+        const targetLang = (cfg.translateTargetLang || 'en').trim().toLowerCase();
+        const sameLanguage =
+          sourceLang === targetLang ||
+          sourceLang.startsWith(`${targetLang}-`) ||
+          targetLang.startsWith(`${sourceLang}-`);
+
         const canTranslate = Boolean(
-          cfg.translateEnabled && cfg.llmApiKey && cfg.llmApiKey.trim()
+          cfg.translateEnabled &&
+            !sameLanguage &&
+            (cfg.aiMode === 'offline' ||
+              (cfg.aiMode === 'auto' && (!online || !cfg.llmApiKey?.trim())) ||
+              (cfg.llmApiKey && cfg.llmApiKey.trim()))
         );
 
-        // Show original immediately in floating caption window while translating
         sendToCaption('caption:update', {
           timestamp,
           original: text,
           translated: '',
           translating: canTranslate,
           showOriginal: cfg.captionShowOriginal !== false,
-          targetLang: cfg.translateTargetLang || 'vi',
+          sourceLang: detectedLang || cfg.sttLanguage || 'vi',
+          targetLang: cfg.translateTargetLang || 'en',
         });
 
         let translated = '';
         if (canTranslate) {
           try {
-            translated = await translateText(text, cfg);
+            const trRes = await translateText(text, cfg, prevContext, online);
+            translated = trRes.text;
           } catch (trErr) {
             sendToRenderer('ai:stt-status', {
               state: 'error',
@@ -411,7 +518,8 @@ function enqueueSttTranscription(samples, startSec, cfg) {
           translated,
           translating: false,
           showOriginal: cfg.captionShowOriginal !== false,
-          targetLang: cfg.translateTargetLang || 'vi',
+          sourceLang: detectedLang || cfg.sttLanguage || 'vi',
+          targetLang: cfg.translateTargetLang || 'en',
         });
 
         sendToRenderer('ai:transcript-segment', {
@@ -419,9 +527,11 @@ function enqueueSttTranscription(samples, startSec, cfg) {
           startSec,
           text,
           translated,
+          detectedLang,
+          engine: sttEngine,
         });
       }
-      sendToRenderer('ai:stt-status', { state: 'idle' });
+      sendToRenderer('ai:stt-status', { state: 'idle', online: net.isOnline() });
     })
     .catch((err) => {
       sendToRenderer('ai:stt-status', { state: 'error', message: err.message });
@@ -433,15 +543,28 @@ ipcMain.handle('recorder:start', (_event, options = {}) => {
     finalizeActiveRecording();
   }
 
-  sttSampleQueue = [];
-  sttSampleCount = 0;
-  sttElapsedOffsetSec = 0;
+  sttSegmenter.reset();
+  sttPreviousText = '';
   sttWorkerPromise = Promise.resolve();
 
   const cfg = loadConfig();
-  const folder = ensureFolderExists(cfg.saveFolder);
   const sampleRate = Number(options.sampleRate) || DEFAULT_SAMPLE_RATE;
+  const captionOnly = Boolean(options.captionOnly);
 
+  if (captionOnly) {
+    activeRecording = {
+      fd: null,
+      filePath: '',
+      dataBytes: 0,
+      sampleRate,
+      startedAt: Date.now(),
+      captionOnly: true,
+    };
+    showCaptionWindow();
+    return { filePath: '', fileName: '', captionOnly: true };
+  }
+
+  const folder = ensureFolderExists(cfg.saveFolder);
   const rawTitle = options.title ? sanitizeFilename(options.title) : '';
   const timestamp = formatTimestampForFilename();
   const baseName = rawTitle ? `${rawTitle}_${timestamp}` : `CuocHop_${timestamp}`;
@@ -463,30 +586,34 @@ ipcMain.handle('recorder:start', (_event, options = {}) => {
     dataBytes: 0,
     sampleRate,
     startedAt: Date.now(),
+    captionOnly: false,
   };
 
-  return { filePath, fileName: path.basename(filePath) };
+  return { filePath, fileName: path.basename(filePath), captionOnly: false };
 });
 
 ipcMain.handle('recorder:chunk', (_event, arrayBuffer) => {
   if (!activeRecording || !arrayBuffer) return { dataBytes: 0 };
 
   const buf = Buffer.from(arrayBuffer);
-  fs.writeSync(activeRecording.fd, buf, 0, buf.length, null);
-  activeRecording.dataBytes += buf.length;
+  if (!activeRecording.captionOnly && activeRecording.fd !== null) {
+    fs.writeSync(activeRecording.fd, buf, 0, buf.length, null);
+    activeRecording.dataBytes += buf.length;
+  }
 
   const cfg = loadConfig();
-  if (cfg.aiEnabled && cfg.sttApiKey && cfg.sttApiKey.trim()) {
+  const shouldTranscribe = activeRecording.captionOnly || cfg.aiEnabled;
+  const hasCloudOrLocal =
+    cfg.aiMode === 'offline' ||
+    cfg.aiMode === 'auto' ||
+    (cfg.sttApiKey && cfg.sttApiKey.trim());
+
+  if (shouldTranscribe && hasCloudOrLocal) {
     const mono16k = downsampleStereoTo16kMono(buf, activeRecording.sampleRate);
     if (mono16k.length > 0) {
-      sttSampleQueue.push(mono16k);
-      sttSampleCount += mono16k.length;
-
-      while (sttSampleCount >= STT_CHUNK_SAMPLES) {
-        const chunk = drainSttSamples(STT_CHUNK_SAMPLES);
-        const startSec = sttElapsedOffsetSec;
-        sttElapsedOffsetSec += chunk.length / TARGET_SAMPLE_RATE;
-        enqueueSttTranscription(chunk, startSec, cfg);
+      const segments = sttSegmenter.feed(mono16k);
+      for (const seg of segments) {
+        enqueueSttTranscription(seg.samples, seg.startSec, cfg);
       }
     }
   }
@@ -495,30 +622,20 @@ ipcMain.handle('recorder:chunk', (_event, arrayBuffer) => {
 });
 
 ipcMain.handle('recorder:stop', async () => {
+  const wasCaptionOnly = Boolean(activeRecording?.captionOnly);
   const saved = finalizeActiveRecording();
   const cfg = loadConfig();
 
-  if (cfg.aiEnabled && cfg.sttApiKey && cfg.sttApiKey.trim() && sttSampleCount > 0) {
-    const remaining = drainSttSamples();
-    const startSec = sttElapsedOffsetSec;
-    sttElapsedOffsetSec += remaining.length / TARGET_SAMPLE_RATE;
-    enqueueSttTranscription(remaining, startSec, cfg);
+  if (wasCaptionOnly || cfg.aiEnabled) {
+    const remaining = sttSegmenter.flush();
+    if (remaining) {
+      enqueueSttTranscription(remaining.samples, remaining.startSec, cfg);
+    }
   }
 
   await sttWorkerPromise.catch(() => {});
-  sttSampleQueue = [];
-  sttSampleCount = 0;
+  sttSegmenter.reset();
   return saved;
-});
-
-ipcMain.handle('ai:summarize', async (_event, { transcript, additional }) => {
-  const cfg = loadConfig();
-  return summarizeTranscript(transcript, cfg, additional);
-});
-
-ipcMain.handle('ai:polish', async (_event, { transcript }) => {
-  const cfg = loadConfig();
-  return polishTranscript(transcript, cfg);
 });
 
 ipcMain.handle('caption:toggle', () => {
@@ -530,40 +647,4 @@ ipcMain.handle('caption:toggle', () => {
 
 ipcMain.handle('caption:hide', () => {
   return hideCaptionWindow();
-});
-
-ipcMain.handle('ai:save-markdown', async (_event, { wavPath, title, transcript, summary }) => {
-  const cfg = loadConfig();
-  const folder = ensureFolderExists(cfg.saveFolder);
-  let mdPath;
-  if (wavPath) {
-    const parsed = path.parse(wavPath);
-    mdPath = path.join(parsed.dir, `${parsed.name}.md`);
-  } else {
-    const base = title ? sanitizeFilename(title) : `CuocHop_${formatTimestampForFilename()}`;
-    mdPath = path.join(folder, `${base}.md`);
-  }
-
-  const lines = [];
-  lines.push(`# ${title && title.trim() ? title.trim() : 'Ghi chú cuộc họp'}`);
-  lines.push(`- Ngày tạo: ${new Date().toLocaleString('vi-VN')}`);
-  if (wavPath) lines.push(`- File ghi âm: ${path.basename(wavPath)}`);
-  lines.push('');
-
-  if (summary && summary.trim()) {
-    lines.push('## Tóm tắt AI');
-    lines.push('');
-    lines.push(summary.trim());
-    lines.push('');
-  }
-
-  if (transcript && transcript.trim()) {
-    lines.push('## Bản chép lời');
-    lines.push('');
-    lines.push(transcript.trim());
-    lines.push('');
-  }
-
-  fs.writeFileSync(mdPath, lines.join('\n'), 'utf8');
-  return { filePath: mdPath, fileName: path.basename(mdPath) };
 });

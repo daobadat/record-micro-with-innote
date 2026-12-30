@@ -1,16 +1,40 @@
 const captionBody = document.getElementById('captionBody');
 const langPill = document.getElementById('langPill');
+const opacityRange = document.getElementById('opacityRange');
+const opacityVal = document.getElementById('opacityVal');
+const colorPicker = document.getElementById('colorPicker');
+const fontSizeVal = document.getElementById('fontSizeVal');
 const btnFontDown = document.getElementById('btnFontDown');
 const btnFontUp = document.getElementById('btnFontUp');
 const btnClear = document.getElementById('btnClear');
 const btnClose = document.getElementById('btnClose');
 
 let fontSize = 16;
+let bgOpacity = 0.88;
+let textColor = '#f8fafc';
 const MAX_ITEMS = 6;
 const items = [];
 
-function applyFontSize() {
-  document.documentElement.style.setProperty('--base-size', `${fontSize}px`);
+function applyAppearance() {
+  const root = document.documentElement;
+  root.style.setProperty('--base-size', `${fontSize}px`);
+  root.style.setProperty('--bg-alpha', String(bgOpacity));
+  root.style.setProperty('--bar-alpha', String(Math.max(0.15, bgOpacity * 0.85)));
+  root.style.setProperty('--border-alpha', String(bgOpacity < 0.15 ? 0.1 : 0.25));
+  root.style.setProperty('--text-color', textColor);
+
+  fontSizeVal.textContent = `${fontSize}px`;
+  opacityRange.value = String(Math.round(bgOpacity * 100));
+  opacityVal.textContent = `${Math.round(bgOpacity * 100)}%`;
+  colorPicker.value = textColor;
+}
+
+function saveAppearance() {
+  window.recorderAPI.setConfig({
+    captionBgOpacity: bgOpacity,
+    captionTextColor: textColor,
+    captionFontSize: fontSize,
+  });
 }
 
 function escapeHtml(str) {
@@ -45,14 +69,28 @@ function renderItems() {
   captionBody.scrollTop = captionBody.scrollHeight;
 }
 
+opacityRange.addEventListener('input', () => {
+  bgOpacity = Math.max(0, Math.min(0.95, Number(opacityRange.value) / 100));
+  applyAppearance();
+  saveAppearance();
+});
+
+colorPicker.addEventListener('input', () => {
+  textColor = colorPicker.value || '#f8fafc';
+  applyAppearance();
+  saveAppearance();
+});
+
 btnFontDown.addEventListener('click', () => {
   fontSize = Math.max(12, fontSize - 2);
-  applyFontSize();
+  applyAppearance();
+  saveAppearance();
 });
 
 btnFontUp.addEventListener('click', () => {
-  fontSize = Math.min(28, fontSize + 2);
-  applyFontSize();
+  fontSize = Math.min(34, fontSize + 2);
+  applyAppearance();
+  saveAppearance();
 });
 
 btnClear.addEventListener('click', () => {
@@ -65,8 +103,10 @@ btnClose.addEventListener('click', () => {
 });
 
 window.recorderAPI.onCaptionUpdate((payload) => {
-  const { timestamp, original, translated, translating, showOriginal, targetLang } = payload;
-  langPill.textContent = translated || translating ? `Dịch → ${(targetLang || 'vi').toUpperCase()}` : 'Lời gốc';
+  const { timestamp, original, translated, translating, showOriginal, sourceLang, targetLang } = payload;
+  const src = (sourceLang || 'vi').slice(0, 4).toUpperCase();
+  const dst = (targetLang || 'en').toUpperCase();
+  langPill.textContent = translated || translating ? `${src} → ${dst}` : src;
 
   const existingIdx = items.findIndex(
     (x) => x.timestamp === timestamp && x.original === original
@@ -82,4 +122,22 @@ window.recorderAPI.onCaptionUpdate((payload) => {
   renderItems();
 });
 
-applyFontSize();
+async function initCaption() {
+  try {
+    const cfg = await window.recorderAPI.getConfig();
+    if (typeof cfg.captionBgOpacity === 'number') {
+      bgOpacity = Math.max(0, Math.min(0.95, cfg.captionBgOpacity));
+    }
+    if (cfg.captionTextColor) {
+      textColor = cfg.captionTextColor;
+    }
+    if (typeof cfg.captionFontSize === 'number') {
+      fontSize = Math.max(12, Math.min(34, cfg.captionFontSize));
+    }
+  } catch {
+    // use defaults
+  }
+  applyAppearance();
+}
+
+initCaption();

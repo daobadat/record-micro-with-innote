@@ -3,15 +3,15 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Meeting Audio Recorder + Innote AI</title>
+  <title>Meeting Audio Recorder</title>
   <link rel="stylesheet" href="styles.css" />
 </head>
 <body>
   <div class="app">
     <header class="header">
       <div>
-        <h1>Meeting Recorder <span class="tag-ai">Innote AI</span></h1>
-        <p class="subtitle">Ghi âm cuộc họp (Loa + Mic), chép lời thực &amp; tóm tắt AI</p>
+        <h1>Meeting Recorder</h1>
+        <p class="subtitle">Ghi âm cuộc họp (Loa + Mic), phụ đề dịch trực tiếp &amp; liên kết NotebookLM</p>
       </div>
       <div class="header-actions">
         <button id="btnCaptionWindow" class="btn btn-small">Phụ đề nổi</button>
@@ -20,11 +20,38 @@
       </div>
     </header>
 
+    <div id="localAiBanner" class="offline-banner hidden">
+      <div id="localAiBannerText" class="offline-banner-text"></div>
+      <div class="offline-banner-actions">
+        <button id="btnSelectLocalDirBanner" class="btn btn-small">Chọn thư mục USB / local-ai</button>
+        <button id="btnOpenSettingsBanner" class="btn btn-small">Cài đặt AI</button>
+      </div>
+    </div>
+
     <section id="aiSettingsCard" class="card settings-card hidden">
       <div class="section-header">
-        <h2>Cấu hình AI (Chép lời &amp; Tóm tắt)</h2>
+        <h2>Cấu hình Phụ đề &amp; Dịch trực tiếp</h2>
         <button id="btnCloseSettings" class="btn-link">Đóng</button>
       </div>
+
+      <div class="mode-bar">
+        <div>
+          <label class="field-label">Chế độ xử lý AI</label>
+          <select id="aiModeSelect" class="select-input">
+            <option value="auto">Tự động (Ưu tiên Cloud, mất mạng chuyển thẳng Offline)</option>
+            <option value="cloud">Chỉ Cloud (Groq / Gemini / OpenAI)</option>
+            <option value="offline">Chỉ Offline (100% trên máy, không cần mạng)</option>
+          </select>
+        </div>
+        <div>
+          <label class="field-label">Thư mục AI Offline (chép từ USB hoặc tải sẵn)</label>
+          <div class="folder-row">
+            <div id="localAiDirPath" class="folder-path">./local-ai</div>
+            <button id="btnSelectLocalAiDir" class="btn btn-small">Chọn thư mục</button>
+          </div>
+        </div>
+      </div>
+      <div id="localAiChecklist" class="local-checklist"></div>
 
       <div class="settings-grid">
         <div class="settings-group">
@@ -45,13 +72,13 @@
               <input type="text" id="sttModel" class="text-input" placeholder="whisper-large-v3-turbo" />
             </div>
             <div>
-              <label class="field-label">Ngôn ngữ</label>
+              <label class="field-label">Ngôn ngữ nói</label>
               <select id="sttLanguage" class="select-input">
-                <option value="vi">Tiếng Việt</option>
+                <option value="vi">Tiếng Việt (Mặc định)</option>
+                <option value="auto">Tự động nhận diện ngôn ngữ</option>
                 <option value="en">English</option>
                 <option value="ko">한국어</option>
                 <option value="zh">中文</option>
-                <option value="auto">Tự động / Đa ngôn ngữ</option>
               </select>
             </div>
           </div>
@@ -61,7 +88,7 @@
         </div>
 
         <div class="settings-group">
-          <h3>2. AI Tóm tắt &amp; Làm mịn</h3>
+          <h3>2. AI Dịch phụ đề trực tiếp</h3>
           <label class="field-label">Nhà cung cấp LLM</label>
           <select id="llmProvider" class="select-input">
             <option value="gemini">Google Gemini</option>
@@ -72,23 +99,10 @@
           </select>
 
           <label class="field-label">API Key LLM</label>
-          <input type="password" id="llmApiKey" class="text-input" placeholder="AIza... hoặc sk-..." />
+          <input type="password" id="llmApiKey" class="text-input" placeholder="AIza... hoặc gsk_..." />
 
-          <div class="row-2">
-            <div>
-              <label class="field-label">Model LLM</label>
-              <input type="text" id="llmModel" class="text-input" placeholder="gemini-2.5-flash" />
-            </div>
-            <div>
-              <label class="field-label">Tự động tóm tắt</label>
-              <select id="autoSummarizeMinutes" class="select-input">
-                <option value="0">Thủ công (bấm nút)</option>
-                <option value="1">Mỗi 1 phút khi ghi</option>
-                <option value="2">Mỗi 2 phút khi ghi</option>
-                <option value="5">Mỗi 5 phút khi ghi</option>
-              </select>
-            </div>
-          </div>
+          <label class="field-label">Model LLM</label>
+          <input type="text" id="llmModel" class="text-input" placeholder="gemini-2.5-flash" />
 
           <label class="field-label">Base URL LLM (tùy chọn)</label>
           <input type="text" id="llmBaseUrl" class="text-input" placeholder="Để trống dùng mặc định" />
@@ -119,6 +133,9 @@
             <button id="btnPause" class="btn btn-secondary" disabled>Tạm dừng</button>
             <button id="btnStop" class="btn btn-danger" disabled>Dừng &amp; Lưu</button>
           </div>
+          <button id="btnLiveCaptionOnly" class="btn btn-live-caption">
+            Chỉ phụ đề Live (Không lưu file .wav)
+          </button>
         </section>
 
         <section class="card">
@@ -182,12 +199,12 @@
         <section class="card ai-panel">
           <div class="section-header">
             <div class="panel-title-wrap">
-              <h2>Lời thoại thực (Live Transcript)</h2>
+              <h2>Phụ đề &amp; Lời thoại thực</h2>
               <span id="sttStatusPill" class="pill pill-muted">Tắt / Chờ</span>
             </div>
             <label class="toggle toggle-compact">
               <input type="checkbox" id="chkAiEnabled" checked />
-              <span>Ghi lời thực</span>
+              <span>Bật phụ đề khi ghi</span>
             </label>
           </div>
 
@@ -197,8 +214,8 @@
               <span>Dịch trực tiếp sang:</span>
             </label>
             <select id="translateTargetLang" class="select-compact">
+              <option value="en">English (Mặc định)</option>
               <option value="vi">Tiếng Việt</option>
-              <option value="en">English</option>
               <option value="ko">한국어</option>
               <option value="zh">中文</option>
               <option value="ja">日本語</option>
@@ -212,41 +229,41 @@
           <textarea
             id="transcriptBox"
             class="ai-textarea"
-            placeholder="Lời thoại theo thời gian thực sẽ xuất hiện tại đây khi bạn bấm Bắt đầu ghi âm (hoặc bạn có thể dán nội dung cuộc họp vào để tóm tắt)..."
-          ></textarea>
-
-          <div class="ai-toolbar">
-            <button id="btnPolish" class="btn btn-small">Làm mịn chữ</button>
-            <button id="btnCopyTranscript" class="btn btn-small">Sao chép lời</button>
-            <button id="btnClearTranscript" class="btn btn-small">Xóa</button>
-          </div>
-        </section>
-
-        <section class="card ai-panel">
-          <div class="section-header">
-            <h2>Tóm tắt AI (Innote)</h2>
-            <div class="summary-controls">
-              <select id="summaryStyle" class="select-compact">
-                <option value="full">Đầy đủ</option>
-                <option value="decisions">Quyết định &amp; Việc cần làm</option>
-                <option value="short">Ngắn gọn (3-6 ý)</option>
-              </select>
-              <button id="btnSummarize" class="btn btn-accent">Tóm tắt ngay</button>
-            </div>
-          </div>
-
-          <textarea
-            id="summaryBox"
-            class="ai-textarea ai-summary"
-            placeholder="Bấm 'Tóm tắt ngay' bất kỳ lúc nào trong khi đang ghi hoặc sau khi dừng để AI tổng hợp nội dung, quyết định và việc cần làm..."
+            placeholder="Lời thoại &amp; bản dịch trực tiếp sẽ xuất hiện tại đây khi bạn bấm Bắt đầu ghi âm hoặc Chỉ phụ đề Live..."
           ></textarea>
 
           <div class="ai-toolbar">
             <span id="aiStatusText" class="ai-status-text"></span>
             <div class="ai-toolbar-right">
-              <button id="btnCopySummary" class="btn btn-small">Sao chép tóm tắt</button>
-              <button id="btnSaveMd" class="btn btn-small btn-success">Lưu .md</button>
+              <button id="btnCopyTranscript" class="btn btn-small">Sao chép lời</button>
+              <button id="btnClearTranscript" class="btn btn-small">Xóa</button>
             </div>
+          </div>
+        </section>
+
+        <section class="card">
+          <div class="section-header">
+            <h2>Liên kết NotebookLM</h2>
+            <button id="btnOpenNotebook" class="btn btn-accent">Mở NotebookLM ngay</button>
+          </div>
+          <label class="field-label">Link Notebook của bạn</label>
+          <input
+            type="url"
+            id="notebookUrl"
+            class="text-input"
+            placeholder="https://notebooklm.google.com/notebook/..."
+            autocomplete="off"
+          />
+          <label class="toggle">
+            <input type="checkbox" id="chkAutoOpenNotebook" checked />
+            <span>Khi dừng &amp; lưu: tự mở NotebookLM và chọn sẵn file mới nhất</span>
+          </label>
+          <p class="hint-text">
+            Mẹo: Nếu dùng Google Drive for Desktop, hãy bấm <b>Đổi thư mục</b> trỏ vào thư mục Google Drive để NotebookLM nhận file qua <b>Add source → Google Drive</b>.
+          </p>
+          <div id="notebookQueueBox" class="queue-box hidden">
+            <span id="notebookQueueText" class="queue-text"></span>
+            <button id="btnSyncNotebookQueue" class="btn btn-small btn-notebook">Đồng bộ ngay</button>
           </div>
         </section>
       </div>

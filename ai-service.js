@@ -1,34 +1,160 @@
+const { ensureLocalServersRunning, checkLocalAssets } = require('./local-ai-manager');
+
 const TARGET_SAMPLE_RATE = 16000;
-const SILENCE_RMS_THRESHOLD = 0.004;
+const SILENCE_RMS_THRESHOLD = 0.008;
 
-// Prompts adapted from Innote (innote/src-tauri/src/llm.rs)
-const POLISH_SYSTEM_PROMPT =
-  'Bạn là bộ hiệu đính bản chép lời cuộc họp. Nhiệm vụ duy nhất là làm mịn câu chữ: sửa lỗi chính tả, dấu câu, viết hoa, tách câu và sửa những từ bị nhận dạng sai rõ ràng do âm thanh. Tuyệt đối KHÔNG thêm ý mới, không bỏ ý, không tóm tắt, không diễn giải, không đổi nghĩa, không đổi số liệu, tên riêng, mốc thời gian hay thứ tự nội dung. Không dịch sang ngôn ngữ khác. Giữ nguyên ngôn ngữ gốc của từng đoạn. Nếu không chắc một từ có bị sai hay không, giữ nguyên từ đó. Chỉ trả về văn bản đã làm mịn, không thêm lời giải thích, tiêu đề hay code fence.';
+const LANG_NAMES = {
+  vi: 'Tiếng Việt',
+  en: 'English',
+  ko: 'tiếng Hàn (Korean)',
+  zh: 'tiếng Trung (Chinese)',
+  ja: 'tiếng Nhật (Japanese)',
+};
 
-const SUMMARY_SYSTEM_PROMPT =
-  'Bạn là trợ lý tóm tắt cuộc họp. Chỉ dùng thông tin có trong bản chép được cung cấp. Tuyệt đối không thêm ý ngoài, không suy đoán, không bịa nội dung. Nếu bản chép không đề cập điều gì thì ghi "Không đề cập". Giữ nguyên tên riêng, con số và mốc thời gian. Trả về bằng đúng ngôn ngữ gốc của bản chép, không dịch. Kết quả trình bày dạng Markdown với các đề mục.';
+const PUNCTUATION_ONLY_RE = /^[\s.,!?…\-–—'"()[\]]+$/;
+const ANNOTATION_RE = /[(（\[【][^)）\]】]*[)）\]】]|♪/g;
+const CLOCK_RE = /^\d{1,2}(:\d{2}){1,2}[.。]?$/;
 
-function buildSummaryPrompt(transcript, style = 'full', additional = '') {
-  let focus = 'Cho bản tóm tắt ngắn gọn 3–6 gạch đầu dòng.';
-  if (style === 'decisions') {
-    focus =
-      'Tập trung vào QUYẾT ĐỊNH và VIỆC CẦN LÀM. Khi có việc cần làm, chỉ ghi người phụ trách/thời hạn nếu bản chép nói rõ.';
-  } else if (style === 'full') {
-    focus = 'Cho bản tóm tắt đầy đủ hơn nhưng vẫn ngắn gọn và có cấu trúc.';
-  }
+const NO_SPEECH_MARKERS = [
+  '没有说话', '无语音', '没有语音', '没有人声', '无人声', '没有人说话', '无人说话',
+  'no speech', 'no spoken', 'no one is speaking', 'nobody is speaking', 'no audible speech', 'no dialogue',
+  'không có tiếng nói', 'không có giọng nói', 'không có lời thoại',
+  '音声がありません', '発話がありません', '話し声はありません', '음성이 없습니다', '말소리가 없습니다',
+];
 
-  let prompt = `BẢN CHÉP CUỘC HỌP:\n${transcript}\n\nYÊU CẦU: ${focus}`;
-  if (additional && additional.trim()) {
-    prompt += `\n\nGhi chú thêm của người dùng:\n${additional.trim()}`;
-  }
-  prompt +=
-    '\n\nTrả về Markdown:\n## Tóm tắt ngắn\n...\n## Quyết định\n...\n## Việc cần làm\n...\n## Rủi ro / câu hỏi mở\n...\nKhông thêm ghi chú ngoài bản chép.';
-  return prompt;
+const HALLUCINATION_PHRASES = [
+  'ghiền mì gõ',
+  'subscribe cho kênh',
+  'đăng ký kênh',
+  'bỏ lỡ những video',
+  'bỏ lỡ video',
+  'cảm ơn các bạn đã theo dõi',
+  'cảm ơn các bạn đã xem',
+  'cảm ơn đã theo dõi',
+  'cảm ơn đã xem video',
+  'hẹn gặp lại các bạn',
+  'hãy nhấn chuông',
+  'like và subscribe',
+  'like và share',
+  'thank you for watching',
+  'thanks for watching',
+  'please subscribe',
+  'like and subscribe',
+  'subscribe to my channel',
+  'don\'t forget to subscribe',
+  'subtitles by',
+  'amara.org',
+  'captioned by',
+  'translated by',
+];
+
+const FILLERS = [
+  '嗯', '啊', '呃', '额', '哦', '噢', '喔', '唔', '哈', '诶', '欸', '哎', '喂', '嘿', '哼',
+  'uh', 'uhm', 'um', 'umm', 'hmm', 'hm', 'mm', 'mhm', 'ah', 'oh', 'eh', 'er', 'erm', 'huh',
+  'à', 'ừm', 'ờ', 'ơ', 'haizz',
+  'え', 'えー', 'あ', 'あー', 'う', 'うー', 'うん', 'うーん', 'ん', 'えっと', 'ええと', 'あの',
+  '음', '어', '아', '응', '흠', '으',
+];
+
+function isCjkChar(ch) {
+  const code = ch.codePointAt(0) || 0;
+  return (
+    (code >= 0x3040 && code <= 0x30ff) ||
+    (code >= 0x3400 && code <= 0x4dbf) ||
+    (code >= 0x4e00 && code <= 0x9fff) ||
+    (code >= 0xf900 && code <= 0xfaff) ||
+    (code >= 0xac00 && code <= 0xd7af)
+  );
 }
 
-/**
- * Downsample interleaved stereo Int16 PCM buffer to 16kHz mono Int16Array.
- */
+function isFillerWord(raw) {
+  let w = '';
+  for (const c of raw) {
+    if (w.length < 2 || w[w.length - 1] !== c || w[w.length - 2] !== c) {
+      w += c;
+    }
+  }
+  if (!w) return true;
+  const ok = new Array(w.length + 1).fill(false);
+  ok[0] = true;
+  for (let i = 1; i <= w.length; i++) {
+    for (const f of FILLERS) {
+      if (f.length <= i && ok[i - f.length] && w.slice(i - f.length, i) === f) {
+        ok[i] = true;
+        break;
+      }
+    }
+  }
+  return ok[w.length];
+}
+
+function isNoise(original, seconds = 0) {
+  const raw = (original || '').trim();
+  if (!raw) return true;
+
+  const text = raw.toLowerCase().replace(ANNOTATION_RE, ' ');
+  if (NO_SPEECH_MARKERS.some((m) => text.includes(m))) return true;
+  if (HALLUCINATION_PHRASES.some((p) => text.includes(p))) return true;
+  if (CLOCK_RE.test(text.trim())) return true;
+
+  const words = [];
+  let word = '';
+  for (const c of text) {
+    if (/[\p{L}\p{N}]/u.test(c)) {
+      word += c;
+    } else if (word) {
+      words.push(word);
+      word = '';
+    }
+  }
+  if (word) words.push(word);
+
+  if (words.length === 0 || words.every(isFillerWord)) return true;
+
+  const units = [];
+  for (const w of words) {
+    if ([...w].some(isCjkChar)) {
+      for (const ch of w) units.push(ch);
+    } else {
+      units.push(w);
+    }
+  }
+
+  const n = units.length;
+  for (let p = 1; p <= 4; p++) {
+    if (n >= 6 * p) {
+      let repeated = true;
+      for (let i = p; i < n; i++) {
+        if (units[i] !== units[i - p]) {
+          repeated = false;
+          break;
+        }
+      }
+      if (repeated) return true;
+    }
+  }
+
+  if (seconds > 0 && n > Math.max(12, 12 * seconds)) return true;
+  return false;
+}
+
+function isEmptyOrNoise(text) {
+  const clean = (text || '').trim();
+  return !clean || clean.length < 2 || PUNCTUATION_ONLY_RE.test(clean);
+}
+
+function detectTextLanguage(text) {
+  const s = (text || '').trim();
+  if (!s) return 'unknown';
+  if (/[\uAC00-\uD7AF\u1100-\u11FF]/.test(s)) return 'ko';
+  if (/[\u3040-\u30FF]/.test(s)) return 'ja';
+  if (/[\u4E00-\u9FFF]/.test(s)) return 'zh';
+  if (/[àáảãạăằắẳẵặâầấẩẫậđèéẻẽẹêềếểễệìíỉĩịòóỏõọôồốổỗộơờớởỡợùúủũụưừứửữựỳýỷỹỵ]/i.test(s)) {
+    return 'vi';
+  }
+  return 'en';
+}
+
 function downsampleStereoTo16kMono(pcmBuffer, inputSampleRate = 48000) {
   const view = new Int16Array(
     pcmBuffer.buffer,
@@ -117,18 +243,47 @@ function resolveSttEndpoint(provider, baseUrl) {
   return 'https://api.groq.com/openai/v1/audio/transcriptions';
 }
 
-async function transcribeChunk(int16Samples, cfg) {
+function extractValidWhisperText(data, seconds = 0) {
+  if (Array.isArray(data?.segments) && data.segments.length > 0) {
+    const kept = data.segments
+      .filter((seg) => {
+        const noSpeech = typeof seg.no_speech_prob === 'number' ? seg.no_speech_prob : 0;
+        const avgLog = typeof seg.avg_logprob === 'number' ? seg.avg_logprob : 0;
+        const compRatio = typeof seg.compression_ratio === 'number' ? seg.compression_ratio : 1;
+        const segDur =
+          typeof seg.start === 'number' && typeof seg.end === 'number' && seg.end > seg.start
+            ? seg.end - seg.start
+            : seconds;
+        return (
+          noSpeech < 0.6 &&
+          avgLog > -1.0 &&
+          compRatio < 2.4 &&
+          !isEmptyOrNoise(seg.text) &&
+          !isNoise(seg.text, segDur)
+        );
+      })
+      .map((seg) => seg.text.trim());
+    const joined = kept.join(' ').trim();
+    return isEmptyOrNoise(joined) || isNoise(joined, seconds) ? '' : joined;
+  }
+  const text = (data?.text || '').trim();
+  return isEmptyOrNoise(text) || isNoise(text, seconds) ? '' : text;
+}
+
+async function fetchWithTimeout(url, options, timeoutMs = 8000) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...options, signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function transcribeCloud(wavBuffer, cfg, previousPrompt = '', seconds = 0) {
   if (!cfg.sttApiKey || !cfg.sttApiKey.trim()) {
     throw new Error('Chưa nhập API key cho Speech-to-Text');
   }
-  if (!int16Samples || int16Samples.length < TARGET_SAMPLE_RATE * 0.4) {
-    return '';
-  }
-  if (computeRms(int16Samples) < SILENCE_RMS_THRESHOLD) {
-    return '';
-  }
-
-  const wavBuffer = buildMono16kWavBuffer(int16Samples);
   const endpoint = resolveSttEndpoint(cfg.sttProvider, cfg.sttBaseUrl);
   const model =
     (cfg.sttModel || '').trim() ||
@@ -137,29 +292,99 @@ async function transcribeChunk(int16Samples, cfg) {
   const form = new FormData();
   form.append('file', new Blob([wavBuffer], { type: 'audio/wav' }), 'chunk.wav');
   form.append('model', model);
-  form.append('response_format', 'json');
+  form.append('response_format', 'verbose_json');
   form.append('temperature', '0');
 
-  const lang = (cfg.sttLanguage || '').trim();
+  if (previousPrompt && previousPrompt.trim() && !isNoise(previousPrompt)) {
+    form.append('prompt', previousPrompt.trim().slice(-140));
+  }
+
+  const lang = (cfg.sttLanguage || 'vi').trim();
   if (lang && lang !== 'auto' && lang !== 'multi') {
     form.append('language', lang);
   }
 
-  const res = await fetch(endpoint, {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${cfg.sttApiKey.trim()}`,
+  const res = await fetchWithTimeout(
+    endpoint,
+    {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${cfg.sttApiKey.trim()}` },
+      body: form,
     },
-    body: form,
-  });
+    10000
+  );
 
   const rawText = await res.text();
   if (!res.ok) {
     throw new Error(formatHttpError(res.status, rawText));
   }
-
   const data = JSON.parse(rawText);
-  return (data.text || '').trim();
+  const text = extractValidWhisperText(data, seconds);
+  const detectedLang = text ? data?.language || detectTextLanguage(text) : '';
+  return { text, detectedLang, engine: 'cloud' };
+}
+
+async function transcribeLocal(wavBuffer, cfg, previousPrompt = '', seconds = 0) {
+  const { whisperUrl } = await ensureLocalServersRunning(cfg.localAiDir);
+  const form = new FormData();
+  form.append('file', new Blob([wavBuffer], { type: 'audio/wav' }), 'chunk.wav');
+  form.append('response_format', 'verbose_json');
+  form.append('temperature', '0.0');
+
+  const lang = (cfg.sttLanguage || 'vi').trim();
+  if (lang && lang !== 'auto' && lang !== 'multi') {
+    form.append('language', lang);
+  } else {
+    form.append('language', 'auto');
+  }
+  if (previousPrompt && previousPrompt.trim() && !isNoise(previousPrompt)) {
+    form.append('prompt', previousPrompt.trim().slice(-140));
+  }
+
+  const res = await fetch(whisperUrl, { method: 'POST', body: form });
+  const rawText = await res.text();
+  if (!res.ok) {
+    throw new Error(`Whisper Local ${res.status}: ${rawText.slice(0, 120)}`);
+  }
+  const data = JSON.parse(rawText);
+  const text = extractValidWhisperText(data, seconds);
+  const detectedLang = text ? data?.language || detectTextLanguage(text) : '';
+  return { text, detectedLang, engine: 'local' };
+}
+
+async function transcribeChunk(int16Samples, cfg, previousPrompt = '', isOnline = true) {
+  if (!int16Samples || int16Samples.length < TARGET_SAMPLE_RATE * 0.2) {
+    return { text: '', detectedLang: '', engine: '' };
+  }
+  if (computeRms(int16Samples) < SILENCE_RMS_THRESHOLD) {
+    return { text: '', detectedLang: '', engine: '' };
+  }
+
+  const seconds = int16Samples.length / TARGET_SAMPLE_RATE;
+  const wavBuffer = buildMono16kWavBuffer(int16Samples);
+  const mode = cfg.aiMode || 'auto';
+
+  if (mode === 'offline') {
+    return transcribeLocal(wavBuffer, cfg, previousPrompt, seconds);
+  }
+  if (mode === 'cloud') {
+    return transcribeCloud(wavBuffer, cfg, previousPrompt, seconds);
+  }
+
+  // mode === 'auto': if offline or no cloud key, switch straight to local with zero timeout wait
+  const hasCloudKey = Boolean(cfg.sttApiKey && cfg.sttApiKey.trim());
+  if (!isOnline || !hasCloudKey) {
+    return transcribeLocal(wavBuffer, cfg, previousPrompt, seconds);
+  }
+
+  try {
+    return await transcribeCloud(wavBuffer, cfg, previousPrompt, seconds);
+  } catch (cloudErr) {
+    if (checkLocalAssets(cfg.localAiDir).ready) {
+      return transcribeLocal(wavBuffer, cfg, previousPrompt, seconds);
+    }
+    throw cloudErr;
+  }
 }
 
 function defaultLlmModel(provider) {
@@ -194,11 +419,11 @@ function resolveChatEndpoint(provider, baseUrl) {
   }
 }
 
-async function callLlm(systemPrompt, userPrompt, cfg) {
+async function callCloudLlm(systemPrompt, userPrompt, cfg) {
   const provider = (cfg.llmProvider || 'gemini').trim().toLowerCase();
   const apiKey = (cfg.llmApiKey || '').trim();
   if (!apiKey) {
-    throw new Error('Chưa nhập API key cho AI Tóm tắt');
+    throw new Error('Chưa nhập API key cho AI Dịch');
   }
   const model = (cfg.llmModel || '').trim() || defaultLlmModel(provider);
   if (!model) {
@@ -212,20 +437,22 @@ async function callLlm(systemPrompt, userPrompt, cfg) {
       'https://generativelanguage.googleapis.com/v1beta';
     const url = `${base}/models/${encodeURIComponent(cleanModel)}:generateContent?key=${encodeURIComponent(apiKey)}`;
 
-    const res = await fetch(url, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        system_instruction: { parts: [{ text: systemPrompt }] },
-        contents: [{ role: 'user', parts: [{ text: userPrompt }] }],
-        generationConfig: { temperature: 0.2, maxOutputTokens: 2048 },
-      }),
-    });
+    const res = await fetchWithTimeout(
+      url,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          system_instruction: { parts: [{ text: systemPrompt }] },
+          contents: [{ role: 'user', parts: [{ text: userPrompt }] }],
+          generationConfig: { temperature: 0.1, maxOutputTokens: 1024 },
+        }),
+      },
+      10000
+    );
 
     const rawText = await res.text();
-    if (!res.ok) {
-      throw new Error(formatHttpError(res.status, rawText));
-    }
+    if (!res.ok) throw new Error(formatHttpError(res.status, rawText));
     const data = JSON.parse(rawText);
     const text =
       data?.candidates?.[0]?.content?.parts
@@ -237,72 +464,105 @@ async function callLlm(systemPrompt, userPrompt, cfg) {
   }
 
   const endpoint = resolveChatEndpoint(provider, cfg.llmBaseUrl);
-  const body = {
-    model,
-    messages: [
-      { role: 'system', content: systemPrompt },
-      { role: 'user', content: userPrompt },
-    ],
-    temperature: 0.2,
-    max_tokens: 2048,
-  };
-
-  const res = await fetch(endpoint, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${apiKey}`,
+  const res = await fetchWithTimeout(
+    endpoint,
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${apiKey}`,
+      },
+      body: JSON.stringify({
+        model,
+        messages: [
+          { role: 'system', content: systemPrompt },
+          { role: 'user', content: userPrompt },
+        ],
+        temperature: 0.1,
+        max_tokens: 1024,
+      }),
     },
-    body: JSON.stringify(body),
-  });
+    10000
+  );
 
   const rawText = await res.text();
-  if (!res.ok) {
-    throw new Error(formatHttpError(res.status, rawText));
-  }
+  if (!res.ok) throw new Error(formatHttpError(res.status, rawText));
   const data = JSON.parse(rawText);
   const text = (data?.choices?.[0]?.message?.content || '').trim();
   if (!text) throw new Error('AI trả về kết quả rỗng');
   return text;
 }
 
-async function summarizeTranscript(transcript, cfg, additional = '') {
-  if (!transcript || !transcript.trim()) {
-    throw new Error('Chưa có lời thoại để tóm tắt');
+async function callLocalLlm(systemPrompt, userPrompt, cfg) {
+  const { llamaUrl } = await ensureLocalServersRunning(cfg.localAiDir);
+  const res = await fetch(llamaUrl, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      messages: [
+        { role: 'system', content: systemPrompt },
+        { role: 'user', content: userPrompt },
+      ],
+      temperature: 0.1,
+      max_tokens: 512,
+    }),
+  });
+  const rawText = await res.text();
+  if (!res.ok) {
+    throw new Error(`Llama Local ${res.status}: ${rawText.slice(0, 120)}`);
   }
-  const prompt = buildSummaryPrompt(transcript, cfg.summaryStyle || 'full', additional);
-  return callLlm(SUMMARY_SYSTEM_PROMPT, prompt, cfg);
+  const data = JSON.parse(rawText);
+  const text = (data?.choices?.[0]?.message?.content || '').trim();
+  if (!text) throw new Error('Llama Local trả về kết quả rỗng');
+  return text;
 }
 
-async function polishTranscript(transcript, cfg) {
-  if (!transcript || !transcript.trim()) {
-    throw new Error('Chưa có lời thoại để làm mịn');
+async function translateText(text, cfg, previousContext = '', isOnline = true) {
+  if (!text || !text.trim()) return { text: '', engine: '' };
+  const targetCode = (cfg.translateTargetLang || 'en').trim();
+  const targetName = LANG_NAMES[targetCode] || 'English';
+  const systemPrompt = `Bạn là trình dịch phụ đề cuộc họp thời gian thực. Dịch câu nói hiện tại sang ${targetName} tự nhiên, súc tích. Nếu người nói ngập ngừng, lặp từ ("à", "ừm") hoặc có lỗi nhẹ do nhận dạng giọng nói (ASR), hãy lược bỏ từ thừa và hiểu đúng nghĩa theo ngữ cảnh trước khi dịch. Giữ nguyên tên riêng, số liệu, thuật ngữ kỹ thuật. Chỉ trả về câu đã dịch, không giải thích, không ngoặc kép.`;
+
+  const userPrompt =
+    previousContext && previousContext.trim()
+      ? `Ngữ cảnh câu trước (chỉ để hiểu nghĩa, KHÔNG dịch lại): "${previousContext.trim().slice(-150)}"\n\nCâu cần dịch: ${text.trim()}`
+      : text.trim();
+
+  const mode = cfg.aiMode || 'auto';
+  if (mode === 'offline') {
+    const out = await callLocalLlm(systemPrompt, userPrompt, cfg);
+    return { text: out, engine: 'local' };
   }
-  const prompt = `BẢN CHÉP GỐC:\n${transcript}\n\nHãy trả lại toàn bộ bản đã làm mịn. Không thêm bình luận, không tóm tắt, không bỏ đoạn nào.`;
-  return callLlm(POLISH_SYSTEM_PROMPT, prompt, cfg);
-}
+  if (mode === 'cloud') {
+    const out = await callCloudLlm(systemPrompt, userPrompt, cfg);
+    return { text: out, engine: 'cloud' };
+  }
 
-const LANG_NAMES = {
-  vi: 'Tiếng Việt',
-  en: 'English',
-  ko: 'tiếng Hàn (Korean)',
-  zh: 'tiếng Trung (Chinese)',
-  ja: 'tiếng Nhật (Japanese)',
-};
+  const hasCloudKey = Boolean(cfg.llmApiKey && cfg.llmApiKey.trim());
+  if (!isOnline || !hasCloudKey) {
+    const out = await callLocalLlm(systemPrompt, userPrompt, cfg);
+    return { text: out, engine: 'local' };
+  }
 
-async function translateText(text, cfg) {
-  if (!text || !text.trim()) return '';
-  const targetCode = (cfg.translateTargetLang || 'vi').trim();
-  const targetName = LANG_NAMES[targetCode] || 'Tiếng Việt';
-  const systemPrompt = `Bạn là trình dịch phụ đề cuộc họp thời gian thực. Chỉ dịch đoạn văn bản được cung cấp sang ${targetName}. Giữ nguyên tên riêng, số liệu, thuật ngữ kỹ thuật phổ biến. Nếu văn bản đã ở ngôn ngữ đích, chỉ làm gọn nhẹ tự nhiên. Chỉ trả về câu đã dịch, không giải thích, không ngoặc kép, không tiền tố.`;
-  return callLlm(systemPrompt, text.trim(), cfg);
+  try {
+    const out = await callCloudLlm(systemPrompt, userPrompt, cfg);
+    return { text: out, engine: 'cloud' };
+  } catch (cloudErr) {
+    if (checkLocalAssets(cfg.localAiDir).ready) {
+      const out = await callLocalLlm(systemPrompt, userPrompt, cfg);
+      return { text: out, engine: 'local' };
+    }
+    throw cloudErr;
+  }
 }
 
 module.exports = {
   TARGET_SAMPLE_RATE,
+  computeRms,
+  detectTextLanguage,
   downsampleStereoTo16kMono,
+  extractValidWhisperText,
+  isNoise,
   transcribeChunk,
-  summarizeTranscript,
-  polishTranscript,
   translateText,
 };

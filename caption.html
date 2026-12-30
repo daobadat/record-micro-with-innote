@@ -25,23 +25,33 @@
       height: 100%;
       display: flex;
       flex-direction: column;
-      background: rgba(15, 23, 42, 0.88);
-      backdrop-filter: blur(12px);
-      border: 1px solid rgba(148, 163, 184, 0.25);
+      background: rgba(15, 23, 42, var(--bg-alpha, 0.88));
+      border: 1px solid rgba(148, 163, 184, var(--border-alpha, 0.25));
       border-radius: 12px;
-      color: #f8fafc;
+      color: var(--text-color, #f8fafc);
       overflow: hidden;
+      transition: background 0.12s, border-color 0.12s;
+    }
+
+    .caption-shell:hover {
+      border-color: rgba(148, 163, 184, 0.45);
     }
 
     .caption-bar {
       display: flex;
       align-items: center;
       justify-content: space-between;
+      gap: 8px;
       padding: 6px 10px;
-      background: rgba(30, 41, 59, 0.72);
+      background: rgba(30, 41, 59, var(--bar-alpha, 0.72));
       border-bottom: 1px solid rgba(148, 163, 184, 0.16);
       -webkit-app-region: drag;
       cursor: move;
+      transition: background 0.15s, opacity 0.15s;
+    }
+
+    .caption-shell:hover .caption-bar {
+      background: rgba(30, 41, 59, 0.88);
     }
 
     .bar-left {
@@ -51,6 +61,7 @@
       font-size: 11.5px;
       font-weight: 600;
       color: #cbd5e1;
+      white-space: nowrap;
     }
 
     .lang-pill {
@@ -64,8 +75,43 @@
     .bar-actions {
       display: flex;
       align-items: center;
-      gap: 4px;
+      gap: 6px;
       -webkit-app-region: no-drag;
+    }
+
+    .ctrl-group {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      background: rgba(15, 23, 42, 0.55);
+      border: 1px solid rgba(148, 163, 184, 0.2);
+      border-radius: 6px;
+      padding: 2px 6px;
+      font-size: 11px;
+      color: #cbd5e1;
+    }
+
+    .opacity-slider {
+      width: 64px;
+      accent-color: #38bdf8;
+      cursor: pointer;
+    }
+
+    .color-picker {
+      width: 20px;
+      height: 18px;
+      border: none;
+      background: transparent;
+      padding: 0;
+      cursor: pointer;
+    }
+
+    .size-val {
+      min-width: 28px;
+      text-align: center;
+      font-size: 11px;
+      font-variant-numeric: tabular-nums;
+      color: #e2e8f0;
     }
 
     .bar-btn {
@@ -101,9 +147,11 @@
 
     .caption-empty {
       margin: auto;
-      color: #94a3b8;
-      font-size: 13px;
+      color: var(--text-color, #94a3b8);
+      opacity: 0.75;
+      font-size: calc(var(--base-size, 16px) * 0.85);
       text-align: center;
+      text-shadow: 0 1px 3px rgba(0, 0, 0, 0.75);
     }
 
     .caption-item {
@@ -119,23 +167,25 @@
     }
 
     .line-original {
-      color: #94a3b8;
-      font-size: calc(var(--base-size, 15px) * 0.82);
+      color: #cbd5e1;
+      font-size: calc(var(--base-size, 16px) * 0.8);
       line-height: 1.35;
+      text-shadow: 0 1px 3px rgba(0, 0, 0, 0.85);
     }
 
     .line-translated {
-      color: #f8fafc;
-      font-size: var(--base-size, 15px);
+      color: var(--text-color, #f8fafc);
+      font-size: var(--base-size, 16px);
       font-weight: 600;
       line-height: 1.4;
-      text-shadow: 0 1px 2px rgba(0, 0, 0, 0.5);
+      text-shadow: 0 1px 4px rgba(0, 0, 0, 0.9);
     }
 
     .line-translating {
       color: #38bdf8;
-      font-size: calc(var(--base-size, 15px) * 0.88);
+      font-size: calc(var(--base-size, 16px) * 0.88);
       font-style: italic;
+      text-shadow: 0 1px 3px rgba(0, 0, 0, 0.85);
     }
 
     ::-webkit-scrollbar {
@@ -151,12 +201,27 @@
   <div class="caption-shell">
     <div class="caption-bar">
       <div class="bar-left">
-        <span>Phụ đề trực tiếp</span>
-        <span id="langPill" class="lang-pill">Dịch → VI</span>
+        <span>Phụ đề</span>
+        <span id="langPill" class="lang-pill">VI → EN</span>
       </div>
       <div class="bar-actions">
-        <button id="btnFontDown" class="bar-btn" title="Giảm cỡ chữ">A-</button>
-        <button id="btnFontUp" class="bar-btn" title="Tăng cỡ chữ">A+</button>
+        <label class="ctrl-group" title="Độ đậm / trong suốt nền phụ đề">
+          <span>Nền</span>
+          <input id="opacityRange" class="opacity-slider" type="range" min="0" max="95" value="88" />
+          <span id="opacityVal">88%</span>
+        </label>
+
+        <label class="ctrl-group" title="Màu chữ phụ đề">
+          <span>Màu</span>
+          <input id="colorPicker" class="color-picker" type="color" value="#f8fafc" />
+        </label>
+
+        <div class="ctrl-group" title="Độ to nhỏ chữ">
+          <button id="btnFontDown" class="bar-btn" title="Giảm cỡ chữ">A-</button>
+          <span id="fontSizeVal" class="size-val">16px</span>
+          <button id="btnFontUp" class="bar-btn" title="Tăng cỡ chữ">A+</button>
+        </div>
+
         <button id="btnClear" class="bar-btn" title="Xóa phụ đề">Xóa</button>
         <button id="btnClose" class="bar-btn close" title="Đóng cửa sổ phụ đề">×</button>
       </div>
